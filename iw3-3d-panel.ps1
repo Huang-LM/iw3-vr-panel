@@ -36,6 +36,15 @@ public static class P32 {
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  public static string WindowSize(IntPtr h) {
+    RECT r;
+    if (!GetWindowRect(h, out r)) return "";
+    return (r.R - r.L) + "x" + (r.B - r.T);
+  }
 
   // dark title bar (Windows 10 2004+ / 11)
   public static void DarkTitleBar(IntPtr h) {
@@ -140,7 +149,10 @@ function Get-ModelName($id) {
 # ---- saved settings ----
 # Fps: frame-rate cap passed to iw3 as --stream-fps; 240 = effectively no cap
 $fpsChoices = @(24, 30, 45, 60, 240)
-$settings = @{ Model = (Get-DefaultModel); MonitorId = ''; Divergence = 1.0; Fps = 60 }
+# Source: 'monitor' or 'window'; WindowTitle / WindowProc: the window last picked (the title can
+# change, e.g. a browser tab, so the process name is kept to find it again)
+$settings = @{ Model = (Get-DefaultModel); MonitorId = ''; Divergence = 1.0; Fps = 60
+               Source = 'monitor'; WindowTitle = ''; WindowProc = '' }
 if (Test-Path $settingsPath) {
     try {
         $s = Get-Content $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -148,6 +160,9 @@ if (Test-Path $settingsPath) {
         if ($s.MonitorId) { $settings.MonitorId = [string]$s.MonitorId }
         if ($s.Divergence) { $settings.Divergence = [double]$s.Divergence }
         if ($s.Fps) { $settings.Fps = [int]$s.Fps }
+        if ($s.Source -eq 'window') { $settings.Source = 'window' }
+        if ($s.WindowTitle) { $settings.WindowTitle = [string]$s.WindowTitle }
+        if ($s.WindowProc) { $settings.WindowProc = [string]$s.WindowProc }
     } catch { }
 }
 if (-not (Test-ModelAvailable $settings.Model)) { $settings.Model = Get-DefaultModel }
@@ -201,6 +216,31 @@ function Resolve-CaptureMonitor($mons, $wantedId) {
     return $mons[0]
 }
 
+# ---- windows (capture a single window) ----
+$skipProcs = @('TextInputHost', 'NVIDIA Overlay', 'ShellExperienceHost', 'SearchHost', 'StartMenuExperienceHost',
+               'wetype_update', 'SystemSettings', 'LockApp', 'Widgets', 'GameBar', 'VirtualDesktop.Streamer')
+$skipTitles = @('2D → 3D 投屏', 'iw3.desktop')   # this panel and the console of the 3D viewer
+function Get-CaptureWindows {
+    $list = @()
+    foreach ($p in @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero -and $_.MainWindowTitle })) {
+        if ($p.Id -eq $PID -or $skipProcs -contains $p.ProcessName) { continue }
+        if ($p.MainWindowTitle -eq $viewerTitle -or $skipTitles -contains $p.MainWindowTitle) { continue }
+        $h = $p.MainWindowHandle
+        $list += [pscustomobject]@{
+            Handle = $h; Title = $p.MainWindowTitle; Proc = $p.ProcessName
+            Size = [P32]::WindowSize($h); Minimized = [P32]::IsIconic($h)
+        }
+    }
+    return ,@($list | Sort-Object Proc, Title)
+}
+# the picked window: same title if it still exists, else the same program (its title changed)
+function Resolve-CaptureWindow($wins) {
+    if (-not $settings.WindowTitle -and -not $settings.WindowProc) { return $null }
+    $w = $wins | Where-Object { $_.Title -eq $settings.WindowTitle } | Select-Object -First 1
+    if (-not $w -and $settings.WindowProc) { $w = $wins | Where-Object { $_.Proc -eq $settings.WindowProc } | Select-Object -First 1 }
+    return $w
+}
+
 # ---- viewer state ----
 function Get-ViewerWindows {
     @(Get-Process python -ErrorAction SilentlyContinue |
@@ -214,6 +254,10 @@ function Get-ViewerCommandLines {
 }
 function Get-Arg($cmdLine, $name) {
     if ($cmdLine -match "--$name\s+(\S+)") { return $Matches[1] }
+    return $null
+}
+function Get-WindowArg($cmdLine) {
+    if ($cmdLine -match '--window-name\s+"([^"]*)"') { return $Matches[1] }
     return $null
 }
 # tail of the iw3 log: latest FPS numbers and the last error line
@@ -515,11 +559,32 @@ function Read-LogTail {
 
     <!-- monitor -->
     <Grid Margin="0,18,0,0">
-      <TextBlock Text="视频在哪块屏幕播放" Style="{StaticResource SectionTitle}"/>
-      <TextBlock Text="3D 画面会铺满另一块屏（优先主屏）" HorizontalAlignment="Right" FontSize="11"
-                 Foreground="{StaticResource Faint}" Margin="0,2,4,0"/>
+      <TextBlock Text="抓哪里的画面" Style="{StaticResource SectionTitle}"/>
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,0,0,8">
+        <RadioButton x:Name="SrcMonitor" Style="{StaticResource Chip}" GroupName="src" Margin="2,0" Padding="0">
+          <TextBlock Text="整块屏幕" FontSize="12"/>
+        </RadioButton>
+        <RadioButton x:Name="SrcWindow" Style="{StaticResource Chip}" GroupName="src" Margin="2,0">
+          <TextBlock Text="单个窗口" FontSize="12"/>
+        </RadioButton>
+      </StackPanel>
     </Grid>
-    <WrapPanel x:Name="MonitorPanel" Margin="-4,0,-4,0"/>
+    <StackPanel x:Name="MonitorBox">
+      <WrapPanel x:Name="MonitorPanel" Margin="-4,0,-4,0"/>
+      <TextBlock Text="选正在放视频的那块屏 · 3D 画面会铺满另一块屏（优先主屏）" FontSize="11"
+                 Foreground="{StaticResource Faint}" Margin="0,4,0,0"/>
+    </StackPanel>
+    <StackPanel x:Name="WindowBox" Visibility="Collapsed">
+      <WrapPanel x:Name="WindowPanel" Margin="-4,0,-4,0"/>
+      <Grid Margin="0,4,0,0">
+        <TextBlock TextWrapping="Wrap" FontSize="11" Foreground="{StaticResource Faint}" Margin="0,0,150,0"
+                   Text="只有一块屏也能用 · 播放器最好全屏或最大化，别最小化 · 开始后改了窗口大小要点「应用更改」"/>
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top">
+          <Button x:Name="WinMore" Style="{StaticResource Link}" Content="显示全部" FontSize="12" Margin="0,0,14,0"/>
+          <Button x:Name="WinRefresh" Style="{StaticResource Link}" Content="刷新列表" FontSize="12"/>
+        </StackPanel>
+      </Grid>
+    </StackPanel>
 
     <!-- strength -->
     <Grid Margin="0,18,0,0">
@@ -566,7 +631,7 @@ $window = [System.Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNod
 $ui = @{}
 foreach ($n in 'StatusDot', 'StatusText', 'FpsBox', 'FpsText', 'CapText', 'WarnBar', 'WarnText', 'ErrorBar',
                'ErrorText', 'ErrorClose', 'ToggleBtn', 'ToggleIcon', 'ToggleText', 'ApplyBtn', 'ModelGrid',
-               'MonitorPanel', 'DivText', 'DivSlider', 'FpsPanel', 'HotkeyPanel', 'HintText', 'LogBtn', 'DownloadBtn') {
+               'MonitorPanel', 'MonitorBox', 'WindowBox', 'WindowPanel', 'WinRefresh', 'WinMore', 'SrcMonitor', 'SrcWindow', 'DivText', 'DivSlider', 'FpsPanel', 'HotkeyPanel', 'HintText', 'LogBtn', 'DownloadBtn') {
     $ui[$n] = $window.FindName($n)
 }
 $iconPath = Join-Path $nunifPkg 'nunif\iw3\desktop\icon.ico'
@@ -767,12 +832,71 @@ function Update-MonitorList {
         [void]$ui.MonitorPanel.Children.Add($rb)
     }
     $script:filling = $false
-    if ($script:monitors.Count -le 1) {
-        $ui.WarnText.Text = '现在只有一块屏：视频和 3D 画面会在同一块屏上，3D 窗口会把自己也抓进去。请打开或接上第二块屏。'
+    Update-SourceWarning
+}
+function Update-SourceWarning {
+    if ($settings.Source -eq 'monitor' -and $script:monitors.Count -le 1) {
+        $ui.WarnText.Text = '现在只有一块屏：抓整块屏幕的话 3D 窗口会把自己也抓进去。请改用「单个窗口」，或接上第二块屏。'
         $ui.WarnBar.Visibility = 'Visible'
     } else {
         $ui.WarnBar.Visibility = 'Collapsed'
     }
+}
+
+# window chips
+$script:windowList = @()
+$script:showAllWindows = $false
+$maxWindows = 6
+$playerPattern = 'PotPlayer|vlc|mpv|mpc|MPC|chrome|msedge|firefox|opera|brave|bilibili|哔哩|Netflix|YouTube|QQPlayer|QyClient|iQIYI|爱奇艺|Tencent|腾讯|youku|优酷|Kodi|Plex|Jellyfin|Emby|SPlayer|zoomplayer|PowerDVD|Video|Player|player'
+function Update-WindowList {
+    $script:windowList = Get-CaptureWindows
+    $sel = Resolve-CaptureWindow $script:windowList
+    $script:filling = $true
+    $ui.WindowPanel.Children.Clear()
+    # the picked window first, then likely video players / browsers, then the rest
+    $shown = @($script:windowList | Sort-Object @{ Expression = {
+        if ($sel -and $_.Handle -eq $sel.Handle) { 0 } elseif ($_.Proc -match $playerPattern) { 1 } else { 2 } } }, Proc, Title)
+    $more = $shown.Count - $maxWindows
+    if (-not $script:showAllWindows -and $more -gt 0) { $shown = $shown[0..($maxWindows - 1)] }
+    $ui.WinMore.Visibility = if ($more -gt 0) { 'Visible' } else { 'Collapsed' }
+    $ui.WinMore.Content = if ($script:showAllWindows) { '收起' } else { "显示全部（$($script:windowList.Count)）" }
+    if ($script:windowList.Count -eq 0) {
+        [void]$ui.WindowPanel.Children.Add((New-Text '  没有找到可以抓的窗口，先打开播放器再点「刷新列表」' 12 '#9A9CA5'))
+    }
+    foreach ($w in $shown) {
+        $rb = New-Object System.Windows.Controls.RadioButton
+        $rb.Style = $window.FindResource('Chip')
+        $rb.GroupName = 'window'
+        $rb.Tag = $w
+        $rb.Width = 262
+        $sp = New-Object System.Windows.Controls.StackPanel
+        [void]$sp.Children.Add((New-Text $w.Proc 13 '#F2F3F5' 'SemiBold'))
+        $t = New-Text $w.Title 11 '#9A9CA5'
+        $t.TextTrimming = 'CharacterEllipsis'
+        $t.ToolTip = $w.Title
+        [void]$sp.Children.Add($t)
+        $extra = if ($w.Minimized) { '已最小化 · 抓不到画面' } else { $w.Size -replace 'x', '×' }
+        [void]$sp.Children.Add((New-Text $extra 10 $(if ($w.Minimized) { '#F5C26B' } else { '#6B6E78' })))
+        $rb.Content = $sp
+        $rb.IsChecked = ($sel -and $w.Handle -eq $sel.Handle)
+        $rb.Add_Checked({
+            param($sender, $e)
+            if ($script:filling) { return }
+            $settings.WindowTitle = [string]$sender.Tag.Title
+            $settings.WindowProc = [string]$sender.Tag.Proc
+            Save-Settings
+            Update-Status
+        })
+        [void]$ui.WindowPanel.Children.Add($rb)
+    }
+    $script:filling = $false
+}
+function Set-Source($src) {
+    $settings.Source = $src
+    $ui.MonitorBox.Visibility = if ($src -eq 'window') { 'Collapsed' } else { 'Visible' }
+    $ui.WindowBox.Visibility = if ($src -eq 'window') { 'Visible' } else { 'Collapsed' }
+    if ($src -eq 'window') { Update-WindowList }
+    Update-SourceWarning
 }
 
 function Start-Viewer {
@@ -786,6 +910,16 @@ function Start-Viewer {
     $settings.Fps = Get-SelectedFps
     Update-MonitorList                                    # monitors may have changed since
     $cap = Resolve-CaptureMonitor $script:monitors $settings.MonitorId
+    $win = $null
+    if ($settings.Source -eq 'window') {
+        Update-WindowList
+        $win = Resolve-CaptureWindow $script:windowList
+        if (-not $win) { Set-Error '没找到要抓的窗口：先打开播放器，在「单个窗口」里选中它。'; return }
+        if ($win.Minimized) { Set-Error "「$($win.Proc)」最小化了，抓不到画面：先把它还原。"; return }
+        if ($win.Title.Contains('"')) { Set-Error '这个窗口的标题里有英文双引号，没法传给 iw3，换个窗口或改用整块屏幕。'; return }
+        $settings.WindowTitle = $win.Title
+        $settings.WindowProc = $win.Proc
+    }
     Save-Settings
     $div = ('{0:0.0}' -f $settings.Divergence)
     $psArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
@@ -795,8 +929,16 @@ function Start-Viewer {
     Set-Error $null
     $script:userStopping = ($script:viewerCount -gt 0)   # the launcher closes the old viewer itself
     $script:launchModel = $settings.Model
-    $script:launcher = Start-Process -FilePath 'powershell.exe' -ArgumentList $psArgs -WindowStyle Hidden -PassThru
-    if ($script:monitors.Count -le 1) {
+    # the window title goes through the environment (inherited by the launcher and the bat):
+    # no quoting problems with titles that contain & % ^ or spaces
+    $env:IW3_WINDOW_NAME = if ($win) { $win.Title } else { $null }
+    try {
+        $script:launcher = Start-Process -FilePath 'powershell.exe' -ArgumentList $psArgs -WindowStyle Hidden -PassThru
+    } finally { $env:IW3_WINDOW_NAME = $null }
+    $script:launchWindow = if ($win) { @{ Handle = $win.Handle; Size = $win.Size } } else { $null }
+    if ($win) {
+        Show-Balloon "正在启动：$(Get-ModelName $settings.Model) · 抓取 $($win.Proc)"
+    } elseif ($script:monitors.Count -le 1) {
         Show-Balloon '只有一块屏，3D 窗口会把自己也抓进去。' 'Warning'
     } else {
         Show-Balloon "正在启动：$(Get-ModelName $settings.Model)"
@@ -859,9 +1001,29 @@ function Test-SettingsChanged {
     if ($info.Model -ne (Get-SelectedModel)) { return $true }
     if ($info.Divergence -and [Math]::Abs([double]$info.Divergence - (Get-Divergence)) -gt 0.01) { return $true }
     if ($info.Fps -and [int]$info.Fps -ne (Get-SelectedFps)) { return $true }
+    if ($settings.Source -eq 'window') {
+        if (-not $info.Window) { return $true }
+        if (Test-WindowResized) { return $true }
+        $w = Resolve-CaptureWindow $script:windowList
+        if (-not $w) { return $false }
+        # same window = same handle (its title may have changed since, e.g. the next video)
+        if ($script:launchWindow) { return ($w.Handle -ne $script:launchWindow.Handle) }
+        return ($w.Title -ne $info.Window)
+    }
+    if ($info.Window) { return $true }
     $cap = Resolve-CaptureMonitor $script:monitors $settings.MonitorId
     if ($null -ne $info.Monitor -and $cap -and [int]$info.Monitor -ne $cap.Index) { return $true }
     return $false
+}
+
+# iw3 fixes the capture size at start: a resized window would be cropped or padded
+$script:launchWindow = $null
+$script:resizeWarn = $false
+function Test-WindowResized {
+    $lw = $script:launchWindow
+    if (-not $lw -or -not $script:viewerInfo -or -not $script:viewerInfo.Window) { return $false }
+    if (-not [P32]::IsWindow($lw.Handle) -or [P32]::IsIconic($lw.Handle)) { return $false }
+    return ([P32]::WindowSize($lw.Handle) -ne $lw.Size)
 }
 
 function Update-Status {
@@ -909,6 +1071,7 @@ function Update-Status {
             $script:viewerInfo = @{
                 Model = (Get-Arg $cl 'depth-model'); Divergence = (Get-Arg $cl 'divergence'); Monitor = (Get-Arg $cl 'monitor-index')
                 Fps = (Get-Arg $cl 'stream-fps')
+                Window = (Get-WindowArg $cl)
             }
         } else {
             # viewer gone without us stopping it -> it crashed or was closed by hand
@@ -938,6 +1101,7 @@ function Update-Status {
         $text = "运行中 · $(Get-ModelName $info.Model)"
         if ($info.Divergence) { $text += " · 强度 $($info.Divergence)" }
         if ($info.Fps) { $text += " · 上限 $(Get-FpsLabel $info.Fps)" }
+        if ($info.Window) { $text += ' · 抓窗口' }
         if ($count -gt 1) { $text += " · $count 个实例" }
         $ui.StatusText.Text = $text
         $trayText = "运行中：$(Get-ModelName $info.Model)"
@@ -977,6 +1141,14 @@ function Update-Status {
     }
     $ui.ToggleBtn.Background = Brush $(if ($running -and -not $busy) { '#3A3D45' } else { '#5B8CFF' })
     $ui.ApplyBtn.Visibility = if ($running -and -not $busy -and (Test-SettingsChanged)) { 'Visible' } else { 'Collapsed' }
+    if ($running -and (Test-WindowResized)) {
+        $ui.WarnText.Text = '播放器窗口的大小变了：点「应用更改」重新开始，不然画面会被裁掉或留黑边。'
+        $ui.WarnBar.Visibility = 'Visible'
+        $script:resizeWarn = $true
+    } elseif ($script:resizeWarn) {
+        $script:resizeWarn = $false
+        Update-SourceWarning
+    }
 
     # tray
     $miToggle.Text = if ($running -or $starting) { "关闭 3D　$($script:hk[1])" } else { "开启 3D　$($script:hk[1])" }
@@ -1075,6 +1247,13 @@ foreach ($rb in $fpsChips.Values) {
         try { Update-Status } catch { }
     })
 }
+$ui.SrcMonitor.IsChecked = ($settings.Source -ne 'window')
+$ui.SrcWindow.IsChecked = ($settings.Source -eq 'window')
+Set-Source $settings.Source
+$ui.SrcMonitor.Add_Checked({ Invoke-Safe { Set-Source 'monitor'; Save-Settings; Update-Status } })
+$ui.SrcWindow.Add_Checked({ Invoke-Safe { Set-Source 'window'; Save-Settings; Update-Status } })
+$ui.WinRefresh.Add_Click({ Invoke-Safe { Update-WindowList; Update-Status } })
+$ui.WinMore.Add_Click({ Invoke-Safe { $script:showAllWindows = -not $script:showAllWindows; Update-WindowList } })
 $ui.DivSlider.Add_ValueChanged({
     Update-DivText
     $settings.Divergence = Get-Divergence

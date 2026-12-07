@@ -7,13 +7,15 @@
 # -LogFile <path>     iw3 output goes to this file (the control panel reads FPS / errors from it)
 # -Capture <name>     capture backend: wc_cuda (NVIDIA, default) or wc_mp (other GPUs)
 # -Fps <n>            frame-rate cap; lower = less GPU load (default 60)
+# -Window <title>     capture this window instead of a monitor (exact title). The panel passes
+#                     it in the IW3_WINDOW_NAME environment variable instead, which is the same.
 # -Quiet              no message boxes; the result is only the exit code (used by the panel):
 #                     0 ok, 2 old viewer would not close, 3 timed out, 4 iw3 exited during startup
 # If a 3D viewer is already running it is closed first, so launching again switches settings.
 # -Force starts another instance alongside a running one (used for testing).
 
 param([string]$Model = '', [string]$Monitor = '', [string]$Divergence = '', [string]$LogFile = '',
-      [string]$Capture = '', [string]$Fps = '', [switch]$Quiet, [switch]$Force)
+      [string]$Capture = '', [string]$Fps = '', [string]$Window = '', [switch]$Quiet, [switch]$Force)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -63,6 +65,8 @@ if ($before.Count -gt 0 -and -not $Force) {
 }
 
 # empty arguments are passed as "" so the bat keeps its defaults for them
+if ($Window) { $env:IW3_WINDOW_NAME = $Window }
+$windowMode = [bool]$env:IW3_WINDOW_NAME
 $batArgs = "`"$root\iw3-desktop-vd.bat`" `"$Model`" `"$Monitor`" `"$Divergence`" `"$LogFile`" `"$Capture`" `"$Fps`""
 # outer quotes: cmd /c strips the first and last quote and keeps the rest intact
 $cmd = Start-Process -FilePath "$env:ComSpec" -ArgumentList '/c', "`"$batArgs`"" -WindowStyle Minimized -PassThru
@@ -90,12 +94,13 @@ if (-not [W32]::IsWindow($h) -or $cmd.HasExited) { Fail 4 "3D 窗口刚出现就
 # focus (sending F11 fails when Windows refuses to bring the window to the foreground).
 # Target: the primary monitor, unless the video (capture) monitor is the primary and another
 # monitor exists - then the first other one, so the viewer never captures itself.
+# With window capture always the primary: a covered window is still captured.
 # Screen.AllScreens has the same order as the capture monitor index.
 # Stop from the control panel, with "停止3D投屏.bat" or Alt+F4 on the 3D window.
 $screens = [System.Windows.Forms.Screen]::AllScreens
 $target = [System.Windows.Forms.Screen]::PrimaryScreen
 $capIdx = -1
-if ([int]::TryParse($Monitor, [ref]$capIdx) -and $capIdx -ge 0 -and $capIdx -lt $screens.Count -and
+if (-not $windowMode -and [int]::TryParse($Monitor, [ref]$capIdx) -and $capIdx -ge 0 -and $capIdx -lt $screens.Count -and
     $screens[$capIdx].Primary -and $screens.Count -gt 1) {
     $target = @($screens | Where-Object { -not $_.Primary })[0]
 }
