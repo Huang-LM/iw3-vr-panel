@@ -1,0 +1,5 @@
+# installed by install.bat
+nunif-windows/
+# runtime files written by the panel
+*.log
+iw3-3d-panel.json
