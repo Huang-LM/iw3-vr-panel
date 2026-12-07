@@ -6,9 +6,11 @@ rem
 rem Arguments (all optional, empty = default below):
 rem   %1 depth model   %2 capture monitor index   %3 divergence (3D strength)
 rem   %4 log file      %5 capture backend (wc_cuda for NVIDIA, wc_mp for other GPUs)
+rem   %6 frame-rate cap (--stream-fps: the main loop sleeps to stay at or below it, so a lower
+rem      value means less GPU load; default 60)
 rem
 rem Picture: native up to 1440p (no downscale) + Full SBS stretched to the window (--fit-window),
-rem shown in VD with the Half SBS 3D mode. --stream-fps is the output cap (default 30), raised to 60.
+rem shown with a Half SBS 3D mode.
 rem
 rem nunif can live in .\nunif-windows (layout created by install.bat) or next to this file
 rem (when these scripts are copied into an existing nunif-windows folder).
@@ -19,11 +21,13 @@ set CAPTURE_MONITOR=1
 set DIVERGENCE=1.0
 set LOG_FILE=
 set CAPTURE=wc_cuda
+set MAX_FPS=60
 if not "%~1"=="" set DEPTH_MODEL=%~1
 if not "%~2"=="" set CAPTURE_MONITOR=%~2
 if not "%~3"=="" set DIVERGENCE=%~3
 if not "%~4"=="" set LOG_FILE=%~4
 if not "%~5"=="" set CAPTURE=%~5
+if not "%~6"=="" set MAX_FPS=%~6
 
 set "NUNIF_PKG=%~dp0nunif-windows"
 if not exist "%NUNIF_PKG%\setenv.bat" set "NUNIF_PKG=%~dp0."
@@ -39,7 +43,7 @@ if not exist "%NUNIF_PKG%\setenv.bat" (
 
 call "%NUNIF_PKG%\setenv.bat"
 pushd "%NUNIF_DIR%"
-set IW3_ARGS=--local-viewer --uncap-fps --fit-window --full-sbs --stream-height 1440 --stream-fps 60 --screenshot %CAPTURE% --monitor-index %CAPTURE_MONITOR% --depth-model %DEPTH_MODEL% --divergence %DIVERGENCE%
+set IW3_ARGS=--local-viewer --uncap-fps --fit-window --full-sbs --stream-height 1440 --stream-fps %MAX_FPS% --screenshot %CAPTURE% --monitor-index %CAPTURE_MONITOR% --depth-model %DEPTH_MODEL% --divergence %DIVERGENCE%
 rem PYTHONUTF8: write the log as UTF-8 (the console default may be a legacy code page)
 if defined LOG_FILE (
   set PYTHONUTF8=1

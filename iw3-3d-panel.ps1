@@ -138,17 +138,22 @@ function Get-ModelName($id) {
 }
 
 # ---- saved settings ----
-$settings = @{ Model = (Get-DefaultModel); MonitorId = ''; Divergence = 1.0 }
+# Fps: frame-rate cap passed to iw3 as --stream-fps; 240 = effectively no cap
+$fpsChoices = @(24, 30, 45, 60, 240)
+$settings = @{ Model = (Get-DefaultModel); MonitorId = ''; Divergence = 1.0; Fps = 60 }
 if (Test-Path $settingsPath) {
     try {
         $s = Get-Content $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($s.Model) { $settings.Model = [string]$s.Model }
         if ($s.MonitorId) { $settings.MonitorId = [string]$s.MonitorId }
         if ($s.Divergence) { $settings.Divergence = [double]$s.Divergence }
+        if ($s.Fps) { $settings.Fps = [int]$s.Fps }
     } catch { }
 }
 if (-not (Test-ModelAvailable $settings.Model)) { $settings.Model = Get-DefaultModel }
 $settings.Divergence = [Math]::Max(0.3, [Math]::Min(2.0, [Math]::Round($settings.Divergence, 1)))
+if ($fpsChoices -notcontains $settings.Fps) { $settings.Fps = 60 }
+function Get-FpsLabel($v) { if ([int]$v -ge 240) { '不限' } else { "$v 帧" } }
 function Save-Settings {
     try { $settings | ConvertTo-Json | Set-Content -Path $settingsPath -Encoding UTF8 } catch { }
 }
@@ -534,6 +539,14 @@ function Read-LogTail {
       <TextBlock Grid.Column="2" Text="强" Foreground="{StaticResource Faint}" VerticalAlignment="Center" Margin="10,0,2,0"/>
     </Grid>
 
+    <!-- frame-rate cap -->
+    <Grid Margin="0,18,0,0">
+      <TextBlock Text="帧率上限" Style="{StaticResource SectionTitle}"/>
+      <TextBlock Text="锁低一点显卡就不会一直跑满 · 看电影 24/30 帧就够" HorizontalAlignment="Right" FontSize="11"
+                 Foreground="{StaticResource Faint}" Margin="0,2,4,0"/>
+    </Grid>
+    <WrapPanel x:Name="FpsPanel" Margin="-4,0,-4,0"/>
+
     <!-- footer -->
     <Border Height="1" Background="{StaticResource Line}" Margin="0,20,0,14"/>
     <WrapPanel x:Name="HotkeyPanel"/>
@@ -553,7 +566,7 @@ $window = [System.Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNod
 $ui = @{}
 foreach ($n in 'StatusDot', 'StatusText', 'FpsBox', 'FpsText', 'CapText', 'WarnBar', 'WarnText', 'ErrorBar',
                'ErrorText', 'ErrorClose', 'ToggleBtn', 'ToggleIcon', 'ToggleText', 'ApplyBtn', 'ModelGrid',
-               'MonitorPanel', 'DivText', 'DivSlider', 'HotkeyPanel', 'HintText', 'LogBtn', 'DownloadBtn') {
+               'MonitorPanel', 'DivText', 'DivSlider', 'FpsPanel', 'HotkeyPanel', 'HintText', 'LogBtn', 'DownloadBtn') {
     $ui[$n] = $window.FindName($n)
 }
 $iconPath = Join-Path $nunifPkg 'nunif\iw3\desktop\icon.ico'
@@ -650,6 +663,26 @@ function Update-DivText {
     $ui.DivText.Text = ('{0:0.0} · {1}' -f $v, $word)
 }
 Update-DivText
+
+# frame-rate cap chips
+$fpsChips = [ordered]@{}
+foreach ($v in $fpsChoices) {
+    $rb = New-Object System.Windows.Controls.RadioButton
+    $rb.Style = $window.FindResource('Chip')
+    $rb.GroupName = 'fps'
+    $rb.Tag = $v
+    $rb.MinWidth = 86
+    $t = New-Text (Get-FpsLabel $v) 13 '#F2F3F5' 'SemiBold'
+    $t.HorizontalAlignment = 'Center'
+    $rb.Content = $t
+    $rb.IsChecked = ($v -eq $settings.Fps)
+    [void]$ui.FpsPanel.Children.Add($rb)
+    $fpsChips[[string]$v] = $rb
+}
+function Get-SelectedFps {
+    foreach ($rb in $fpsChips.Values) { if ($rb.IsChecked) { return [int]$rb.Tag } }
+    return 60
+}
 
 # ---- tray icon (WinForms NotifyIcon works under the WPF dispatcher) ----
 $trayIcon = if (Test-Path $iconPath) { New-Object System.Drawing.Icon($iconPath) } else { [System.Drawing.SystemIcons]::Application }
@@ -750,6 +783,7 @@ function Start-Viewer {
     }
     $settings.Model = Get-SelectedModel
     $settings.Divergence = Get-Divergence
+    $settings.Fps = Get-SelectedFps
     Update-MonitorList                                    # monitors may have changed since
     $cap = Resolve-CaptureMonitor $script:monitors $settings.MonitorId
     Save-Settings
@@ -757,7 +791,7 @@ function Start-Viewer {
     $psArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
                 '-File', "`"$root\iw3-3d-launch.ps1`"", '-Quiet',
                 '-Model', $settings.Model, '-Monitor', "$($cap.Index)", '-Divergence', $div,
-                '-LogFile', "`"$logPath`"", '-Capture', $capture)
+                '-LogFile', "`"$logPath`"", '-Capture', $capture, '-Fps', "$($settings.Fps)")
     Set-Error $null
     $script:userStopping = ($script:viewerCount -gt 0)   # the launcher closes the old viewer itself
     $script:launchModel = $settings.Model
@@ -824,6 +858,7 @@ function Test-SettingsChanged {
     if (-not $info) { return $false }
     if ($info.Model -ne (Get-SelectedModel)) { return $true }
     if ($info.Divergence -and [Math]::Abs([double]$info.Divergence - (Get-Divergence)) -gt 0.01) { return $true }
+    if ($info.Fps -and [int]$info.Fps -ne (Get-SelectedFps)) { return $true }
     $cap = Resolve-CaptureMonitor $script:monitors $settings.MonitorId
     if ($null -ne $info.Monitor -and $cap -and [int]$info.Monitor -ne $cap.Index) { return $true }
     return $false
@@ -873,6 +908,7 @@ function Update-Status {
             $cl = @(Get-ViewerCommandLines) | Select-Object -First 1
             $script:viewerInfo = @{
                 Model = (Get-Arg $cl 'depth-model'); Divergence = (Get-Arg $cl 'divergence'); Monitor = (Get-Arg $cl 'monitor-index')
+                Fps = (Get-Arg $cl 'stream-fps')
             }
         } else {
             # viewer gone without us stopping it -> it crashed or was closed by hand
@@ -901,6 +937,7 @@ function Update-Status {
         $ui.StatusDot.Fill = Brush '#3DD68C'
         $text = "运行中 · $(Get-ModelName $info.Model)"
         if ($info.Divergence) { $text += " · 强度 $($info.Divergence)" }
+        if ($info.Fps) { $text += " · 上限 $(Get-FpsLabel $info.Fps)" }
         if ($count -gt 1) { $text += " · $count 个实例" }
         $ui.StatusText.Text = $text
         $trayText = "运行中：$(Get-ModelName $info.Model)"
@@ -1026,6 +1063,14 @@ foreach ($rb in $cards.Values) {
     $rb.Add_Checked({
         param($sender, $e)
         $settings.Model = [string]$sender.Tag
+        Save-Settings
+        try { Update-Status } catch { }
+    })
+}
+foreach ($rb in $fpsChips.Values) {
+    $rb.Add_Checked({
+        param($sender, $e)
+        $settings.Fps = [int]$sender.Tag
         Save-Settings
         try { Update-Status } catch { }
     })

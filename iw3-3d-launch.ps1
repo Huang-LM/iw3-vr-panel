@@ -6,13 +6,14 @@
 # -Divergence <num>   3D strength         }
 # -LogFile <path>     iw3 output goes to this file (the control panel reads FPS / errors from it)
 # -Capture <name>     capture backend: wc_cuda (NVIDIA, default) or wc_mp (other GPUs)
+# -Fps <n>            frame-rate cap; lower = less GPU load (default 60)
 # -Quiet              no message boxes; the result is only the exit code (used by the panel):
 #                     0 ok, 2 old viewer would not close, 3 timed out, 4 iw3 exited during startup
 # If a 3D viewer is already running it is closed first, so launching again switches settings.
 # -Force starts another instance alongside a running one (used for testing).
 
 param([string]$Model = '', [string]$Monitor = '', [string]$Divergence = '', [string]$LogFile = '',
-      [string]$Capture = '', [switch]$Quiet, [switch]$Force)
+      [string]$Capture = '', [string]$Fps = '', [switch]$Quiet, [switch]$Force)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -62,7 +63,7 @@ if ($before.Count -gt 0 -and -not $Force) {
 }
 
 # empty arguments are passed as "" so the bat keeps its defaults for them
-$batArgs = "`"$root\iw3-desktop-vd.bat`" `"$Model`" `"$Monitor`" `"$Divergence`" `"$LogFile`" `"$Capture`""
+$batArgs = "`"$root\iw3-desktop-vd.bat`" `"$Model`" `"$Monitor`" `"$Divergence`" `"$LogFile`" `"$Capture`" `"$Fps`""
 # outer quotes: cmd /c strips the first and last quote and keeps the rest intact
 $cmd = Start-Process -FilePath "$env:ComSpec" -ArgumentList '/c', "`"$batArgs`"" -WindowStyle Minimized -PassThru
 
