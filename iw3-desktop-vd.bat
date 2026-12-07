@@ -16,6 +16,7 @@ rem Window capture: when the environment variable IW3_WINDOW_NAME holds a window
 rem window is captured instead of a monitor (%2 is then ignored). It is an environment variable
 rem rather than an argument because titles may contain & %% ^ and other characters cmd would
 rem mangle; delayed expansion below passes it through untouched.
+rem IW3_WINDOW_CROP may add --crop-top/left/right/bottom (numbers only) to cut off the title bar.
 rem
 rem nunif can live in .\nunif-windows (layout created by install.bat) or next to this file
 rem (when these scripts are copied into an existing nunif-windows folder).
@@ -63,9 +64,9 @@ goto done
 :run_window
 setlocal EnableDelayedExpansion
 if defined LOG_FILE (
-  python -u -m iw3.desktop %IW3_ARGS% --window-name "!IW3_WINDOW_NAME!" > "%LOG_FILE%" 2>&1
+  python -u -m iw3.desktop %IW3_ARGS% %IW3_WINDOW_CROP% --window-name "!IW3_WINDOW_NAME!" > "%LOG_FILE%" 2>&1
 ) else (
-  python -m iw3.desktop %IW3_ARGS% --window-name "!IW3_WINDOW_NAME!"
+  python -m iw3.desktop %IW3_ARGS% %IW3_WINDOW_CROP% --window-name "!IW3_WINDOW_NAME!"
 )
 endlocal & set RC=%ERRORLEVEL%
 

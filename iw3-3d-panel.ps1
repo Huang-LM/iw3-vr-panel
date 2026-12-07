@@ -45,6 +45,24 @@ public static class P32 {
     if (!GetWindowRect(h, out r)) return "";
     return (r.R - r.L) + "x" + (r.B - r.T);
   }
+  [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RECT r, int size);
+  [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out RECT r);
+  public struct POINT { public int X, Y; }
+  [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref POINT p);
+  // pixels between the captured frame (the visible window bounds) and the content area:
+  // title bar and borders, as "top left right bottom"
+  public static int[] ClientCrop(IntPtr h) {
+    RECT f, c;
+    if (DwmGetWindowAttribute(h, 9, out f, Marshal.SizeOf(typeof(RECT))) != 0) {   // DWMWA_EXTENDED_FRAME_BOUNDS
+      if (!GetWindowRect(h, out f)) return new int[] { 0, 0, 0, 0 };
+    }
+    if (!GetClientRect(h, out c)) return new int[] { 0, 0, 0, 0 };
+    POINT p = new POINT();
+    if (!ClientToScreen(h, ref p)) return new int[] { 0, 0, 0, 0 };
+    int top = p.Y - f.T, left = p.X - f.L;
+    int right = f.R - (p.X + c.R), bottom = f.B - (p.Y + c.B);
+    return new int[] { Math.Max(0, top), Math.Max(0, left), Math.Max(0, right), Math.Max(0, bottom) };
+  }
 
   // dark title bar (Windows 10 2004+ / 11)
   public static void DarkTitleBar(IntPtr h) {
@@ -932,9 +950,15 @@ function Start-Viewer {
     # the window title goes through the environment (inherited by the launcher and the bat):
     # no quoting problems with titles that contain & % ^ or spaces
     $env:IW3_WINDOW_NAME = if ($win) { $win.Title } else { $null }
+    # cut the title bar and borders off: only the content of the window is captured
+    $env:IW3_WINDOW_CROP = $null
+    if ($win) {
+        $c = [P32]::ClientCrop($win.Handle)
+        $env:IW3_WINDOW_CROP = "--crop-top $($c[0]) --crop-left $($c[1]) --crop-right $($c[2]) --crop-bottom $($c[3])"
+    }
     try {
         $script:launcher = Start-Process -FilePath 'powershell.exe' -ArgumentList $psArgs -WindowStyle Hidden -PassThru
-    } finally { $env:IW3_WINDOW_NAME = $null }
+    } finally { $env:IW3_WINDOW_NAME = $null; $env:IW3_WINDOW_CROP = $null }
     $script:launchWindow = if ($win) { @{ Handle = $win.Handle; Size = $win.Size } } else { $null }
     if ($win) {
         Show-Balloon "正在启动：$(Get-ModelName $settings.Model) · 抓取 $($win.Proc)"
