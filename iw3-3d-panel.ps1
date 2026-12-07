@@ -539,7 +539,7 @@ function Read-LogTail {
     <WrapPanel x:Name="HotkeyPanel"/>
     <Grid Margin="0,10,0,0">
       <TextBlock x:Name="HintText" TextWrapping="Wrap" FontSize="12" Foreground="{StaticResource Faint}" Margin="0,0,190,0"
-                 Text="关闭窗口会缩到右下角托盘 · VD 里看 3D 画面那块屏，3D 模式选 Half SBS"/>
+                 Text="关闭窗口会缩到右下角托盘 · 在头显/眼镜/3D 电视上把 3D 画面那块屏设为左右 3D（Half SBS）"/>
       <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top">
         <Button x:Name="DownloadBtn" Style="{StaticResource Link}" Content="下载高清模型" FontSize="12"
                 Margin="0,0,14,0" Visibility="Collapsed"/>
