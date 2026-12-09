@@ -10,16 +10,16 @@ if (-not (Test-Path (Join-Path $pkg 'nunif\iw3'))) {
 $dir = Join-Path $pkg 'nunif\iw3\pretrained_models\hub\checkpoints'
 
 $files = @(
-    @{ Id = 'Distill_Any_B'; Name = '推荐';    Note = '约 45 帧，边缘锐利，大多数人选这个就够'; GB = 0.4
+    @{ Id = 'Distill_Any_B'; Name = '推荐';    Note = '约 55 帧，边缘锐利，大多数人选这个就够'; GB = 0.4
        File = 'distill_any_depth_vitb.safetensors'
        Url = 'https://huggingface.co/xingyang1/Distill-Any-Depth/resolve/main/base/model.safetensors?download=true' },
-    @{ Id = 'Any_V2_B';      Name = '清晰';    Note = '约 44 帧';                               GB = 0.4
+    @{ Id = 'Any_V2_B';      Name = '清晰';    Note = '约 55 帧';                               GB = 0.4
        File = 'depth_anything_v2_vitb.pth'
        Url = 'https://huggingface.co/depth-anything/Depth-Anything-V2-Base/resolve/main/depth_anything_v2_vitb.pth' },
-    @{ Id = 'Any_V2_L';      Name = '超清';    Note = '约 26 帧，细节最多，需要高端显卡';       GB = 1.3
+    @{ Id = 'Any_V2_L';      Name = '超清';    Note = '约 38 帧（开编译加速约 45），细节最多，需要高端显卡'; GB = 1.3
        File = 'depth_anything_v2_vitl.pth'
        Url = 'https://huggingface.co/depth-anything/Depth-Anything-V2-Large/resolve/main/depth_anything_v2_vitl.pth' },
-    @{ Id = 'Distill_Any_L'; Name = '超清·锐'; Note = '约 26 帧，需要高端显卡';                 GB = 1.3
+    @{ Id = 'Distill_Any_L'; Name = '超清·锐'; Note = '约 38 帧（开编译加速约 45），需要高端显卡'; GB = 1.3
        File = 'distill_any_depth_vitl.safetensors'
        Url = 'https://huggingface.co/xingyang1/Distill-Any-Depth/resolve/main/large/model.safetensors?download=true' }
 )

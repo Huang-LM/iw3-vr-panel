@@ -1,4 +1,5 @@
-﻿# Installs nunif (which contains iw3) into .\nunif-windows and puts a "3D 控制面板" shortcut on the desktop.
+﻿# Installs nunif (which contains iw3) into .\nunif-windows, adds the Python headers the compile speed-up
+# (torch.compile) needs, and puts a "3D 控制面板" shortcut on the desktop.
 # Started by install.bat. Running it again updates an existing install.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -15,7 +16,7 @@ try {
     if (-not (Test-Path (Join-Path $pkg 'install.bat'))) {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $zip = Join-Path $env:TEMP 'nunif-windows.zip'
-        Write-Host "[1/3] 下载 nunif 安装包：$zipUrl"
+        Write-Host "[1/4] 下载 nunif 安装包：$zipUrl"
         $ProgressPreference = 'SilentlyContinue'   # the progress bar makes Invoke-WebRequest very slow
         Invoke-WebRequest -Uri $zipUrl -OutFile $zip -UseBasicParsing
         Write-Host '      解压……'
@@ -30,17 +31,32 @@ try {
         Remove-Item $zip -Force -ErrorAction SilentlyContinue
         if (-not (Test-Path (Join-Path $pkg 'install.bat'))) { throw '解压后没找到 install.bat，安装包结构可能变了。' }
     } else {
-        Write-Host '[1/3] 已有 nunif-windows，跳过下载，直接更新。'
+        Write-Host '[1/4] 已有 nunif-windows，跳过下载，直接更新。'
     }
 
-    Write-Host '[2/3] 运行 nunif 安装程序（下载 Python / PyTorch，时间较长；结束时按任意键继续）'
+    Write-Host '[2/4] 运行 nunif 安装程序（下载 Python / PyTorch，时间较长；结束时按任意键继续）'
     Push-Location $pkg
     & cmd.exe /c install.bat
     $rc = $LASTEXITCODE
     Pop-Location
     if ($rc -ne 0) { throw "nunif 安装程序返回错误码 $rc，请查看上面的输出。" }
 
-    Write-Host '[3/3] 创建桌面快捷方式'
+    Write-Host '[3/4] 安装编译加速要用的 Python 开发文件（装不上也不影响正常使用）'
+    $pyHeader = Join-Path $pkg 'python\include\Python.h'
+    $devBat = Join-Path $pkg 'torch_compile\install_python_dev.bat'
+    if (Test-Path $pyHeader) {
+        Write-Host '      已经装过，跳过。'
+    } elseif (Test-Path $devBat) {
+        # < nul: the script ends with "pause"
+        & cmd.exe /c "`"$devBat`" < nul" | Out-Host
+        if (-not (Test-Path $pyHeader)) {
+            Write-Host '      没装上，编译加速暂时用不了；以后可以在面板里点「安装」再试。' -ForegroundColor Yellow
+        }
+    } else {
+        Write-Host '      这个版本的 nunif 没带安装脚本，跳过（编译加速用不了）。' -ForegroundColor Yellow
+    }
+
+    Write-Host '[4/4] 创建桌面快捷方式'
     $desktop = [Environment]::GetFolderPath('Desktop')
     $ws = New-Object -ComObject WScript.Shell
     $lnk = $ws.CreateShortcut((Join-Path $desktop '3D 控制面板.lnk'))

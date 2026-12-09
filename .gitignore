@@ -1,5 +1,9 @@
 # installed by install.bat
 nunif-windows/
-# runtime files written by the panel
+# runtime files written by the panel and the 3D host
 *.log
+*.tmp
 iw3-3d-panel.json
+iw3-3d-control.json
+iw3-3d-status.json
+__pycache__/

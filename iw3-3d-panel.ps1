@@ -1,17 +1,21 @@
-﻿# Control panel for 2D->3D (iw3-desktop Local Viewer, for Virtual Desktop) - WPF, dark theme.
+﻿# Control panel for 2D->3D (iw3-desktop Local Viewer) - WPF, dark theme.
 # Start it with "3D控制面板.bat". Closing the window hides it to the notification area (tray);
 # global hotkeys work while wearing the headset (the first free combination of each is used):
 #   on/off 3D: Ctrl+Alt+3     next model: Ctrl+Alt+M / Ctrl+Alt+4     show panel: Ctrl+Alt+P / Ctrl+Alt+5
-# Start / switch goes through iw3-3d-launch.ps1, stop sends WM_CLOSE to the viewer.
-# iw3 output goes to iw3-3d.log; FPS and errors are read from there.
+# The 3D picture comes from iw3-3d-host.py (started through iw3-3d-host.bat), a process that stays
+# around and follows iw3-3d-control.json, written here (what should run), and reports in
+# iw3-3d-status.json (state, FPS, errors). Changes apply to the running picture right away.
+# The host's output goes to iw3-3d.log.
 # Choices are saved in iw3-3d-panel.json (the video monitor is remembered by its device id,
 # because monitor numbers change when Virtual Desktop connects / disconnects).
-# The previous WinForms version is kept as iw3-3d-panel-classic.ps1.
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $settingsPath = Join-Path $root 'iw3-3d-panel.json'
 $logPath = Join-Path $root 'iw3-3d.log'
+$controlPath = Join-Path $root 'iw3-3d-control.json'
+$statusPath = Join-Path $root 'iw3-3d-status.json'
+$hostBat = Join-Path $root 'iw3-3d-host.bat'
 $viewerTitle = 'iw3-desktop: Local Viewer'
 
 Add-Type -AssemblyName System.Windows.Forms
@@ -32,12 +36,10 @@ using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 public static class P32 {
-  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
-  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   public static string WindowSize(IntPtr h) {
@@ -45,25 +47,6 @@ public static class P32 {
     if (!GetWindowRect(h, out r)) return "";
     return (r.R - r.L) + "x" + (r.B - r.T);
   }
-  [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RECT r, int size);
-  [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out RECT r);
-  public struct POINT { public int X, Y; }
-  [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr h, ref POINT p);
-  // pixels between the captured frame (the visible window bounds) and the content area:
-  // title bar and borders, as "top left right bottom"
-  public static int[] ClientCrop(IntPtr h) {
-    RECT f, c;
-    if (DwmGetWindowAttribute(h, 9, out f, Marshal.SizeOf(typeof(RECT))) != 0) {   // DWMWA_EXTENDED_FRAME_BOUNDS
-      if (!GetWindowRect(h, out f)) return new int[] { 0, 0, 0, 0 };
-    }
-    if (!GetClientRect(h, out c)) return new int[] { 0, 0, 0, 0 };
-    POINT p = new POINT();
-    if (!ClientToScreen(h, ref p)) return new int[] { 0, 0, 0, 0 };
-    int top = p.Y - f.T, left = p.X - f.L;
-    int right = f.R - (p.X + c.R), bottom = f.B - (p.Y + c.B);
-    return new int[] { Math.Max(0, top), Math.Max(0, left), Math.Max(0, right), Math.Max(0, bottom) };
-  }
-
   // dark title bar (Windows 10 2004+ / 11)
   public static void DarkTitleBar(IntPtr h) {
     int on = 1;
@@ -131,23 +114,33 @@ $nunifPkg = if (Test-Path (Join-Path $root 'nunif-windows\setenv.bat')) { Join-P
 $nunifInstalled = Test-Path (Join-Path $nunifPkg 'nunif\iw3\desktop')
 $checkpointDir = Join-Path $nunifPkg 'nunif\iw3\pretrained_models\hub\checkpoints'
 $downloadBat = Join-Path $root '下载高清模型.bat'
+# compile speed-up (torch.compile): an NVIDIA GPU and the Python headers, which nunif's
+# torch_compile\install_python_dev.bat adds to its embedded Python
+$compileInstaller = Join-Path $nunifPkg 'torch_compile\install_python_dev.bat'
+function Test-CompileReady { return (Test-Path (Join-Path $nunifPkg 'python\include\Python.h')) }
 # capture backend: wc_cuda keeps frames on an NVIDIA GPU; wc_mp works with any GPU
 $capture = 'wc_mp'
 try {
     if (@(Get-CimInstance Win32_VideoController -ErrorAction Stop | Where-Object { $_.Name -match 'NVIDIA' }).Count -gt 0) { $capture = 'wc_cuda' }
 } catch { }
 
-# ---- models (fps measured on an RTX 5090 at 1440p Full SBS - only a rough guide) ----
+# ---- models ----
+# Fps: measured on an RTX 5090 with a 1440p 164 Hz screen, Full SBS (only a rough guide);
+# FpsFast: with the compile speed-up. About 55 is the most Windows screen capture delivers there.
 # File: weights under a non-commercial licence (CC BY-NC 4.0) that iw3 does not download itself;
 # "下载高清模型.bat" fetches them. Models without File are downloaded by iw3 on first use.
 $models = @(
-    @{ Id = 'Any_V2_S';      Name = '流畅';    Stars = 2; Fps = '约 48 帧'; Tag = '最快';     File = '' },
-    @{ Id = 'Distill_Any_B'; Name = '推荐';    Stars = 4; Fps = '约 45 帧'; Tag = '推荐';     File = 'distill_any_depth_vitb.safetensors' },
-    @{ Id = 'Any_V2_B';      Name = '清晰';    Stars = 4; Fps = '约 44 帧'; Tag = '';         File = 'depth_anything_v2_vitb.pth' },
-    @{ Id = 'Any_V2_L';      Name = '超清';    Stars = 5; Fps = '约 26 帧'; Tag = '适合电影'; File = 'depth_anything_v2_vitl.pth' },
-    @{ Id = 'Distill_Any_L'; Name = '超清·锐'; Stars = 5; Fps = '约 26 帧'; Tag = '边缘更锐'; File = 'distill_any_depth_vitl.safetensors' },
-    @{ Id = 'VDA_Stream_S';  Name = '防闪烁';  Stars = 3; Fps = '约 20 帧'; Tag = '视频专用'; File = '' }
+    @{ Id = 'Any_V2_S';      Name = '流畅';    Stars = 2; Fps = 55; FpsFast = 55; Tag = '最省显卡'; File = '' },
+    @{ Id = 'Distill_Any_B'; Name = '推荐';    Stars = 4; Fps = 55; FpsFast = 55; Tag = '推荐';     File = 'distill_any_depth_vitb.safetensors' },
+    @{ Id = 'Any_V2_B';      Name = '清晰';    Stars = 4; Fps = 55; FpsFast = 55; Tag = '';         File = 'depth_anything_v2_vitb.pth' },
+    @{ Id = 'Any_V2_L';      Name = '超清';    Stars = 5; Fps = 38; FpsFast = 45; Tag = '适合电影'; File = 'depth_anything_v2_vitl.pth' },
+    @{ Id = 'Distill_Any_L'; Name = '超清·锐'; Stars = 5; Fps = 38; FpsFast = 45; Tag = '边缘更锐'; File = 'distill_any_depth_vitl.safetensors' },
+    @{ Id = 'VDA_Stream_S';  Name = '防闪烁';  Stars = 3; Fps = 43; FpsFast = 55; Tag = '视频专用'; File = '' }
 )
+function Get-FpsText($m) {
+    if ($m.FpsFast -ne $m.Fps) { return "约 $($m.Fps) 帧 · 加速 $($m.FpsFast)" }
+    return "约 $($m.Fps) 帧"
+}
 function Test-ModelAvailable($id) {
     $m = $models | Where-Object { $_.Id -eq $id } | Select-Object -First 1
     if (-not $m) { return $false }
@@ -169,8 +162,10 @@ function Get-ModelName($id) {
 $fpsChoices = @(24, 30, 45, 60, 240)
 # Source: 'monitor' or 'window'; WindowTitle / WindowProc: the window last picked (the title can
 # change, e.g. a browser tab, so the process name is kept to find it again)
+# Detail: input size of the depth model (low / standard / high); Compile: torch.compile speed-up
+$detailChoices = @('low', 'standard', 'high')
 $settings = @{ Model = (Get-DefaultModel); MonitorId = ''; Divergence = 1.0; Fps = 60
-               Source = 'monitor'; WindowTitle = ''; WindowProc = '' }
+               Source = 'monitor'; WindowTitle = ''; WindowProc = ''; Detail = 'standard'; Compile = $false }
 if (Test-Path $settingsPath) {
     try {
         $s = Get-Content $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -181,11 +176,14 @@ if (Test-Path $settingsPath) {
         if ($s.Source -eq 'window') { $settings.Source = 'window' }
         if ($s.WindowTitle) { $settings.WindowTitle = [string]$s.WindowTitle }
         if ($s.WindowProc) { $settings.WindowProc = [string]$s.WindowProc }
+        if ($s.Detail) { $settings.Detail = [string]$s.Detail }
+        if ($null -ne $s.Compile) { $settings.Compile = [bool]$s.Compile }
     } catch { }
 }
 if (-not (Test-ModelAvailable $settings.Model)) { $settings.Model = Get-DefaultModel }
 $settings.Divergence = [Math]::Max(0.3, [Math]::Min(2.0, [Math]::Round($settings.Divergence, 1)))
 if ($fpsChoices -notcontains $settings.Fps) { $settings.Fps = 60 }
+if ($detailChoices -notcontains $settings.Detail) { $settings.Detail = 'standard' }
 function Get-FpsLabel($v) { if ([int]$v -ge 240) { '不限' } else { "$v 帧" } }
 function Save-Settings {
     try { $settings | ConvertTo-Json | Set-Content -Path $settingsPath -Encoding UTF8 } catch { }
@@ -259,29 +257,104 @@ function Resolve-CaptureWindow($wins) {
     return $w
 }
 
-# ---- viewer state ----
-function Get-ViewerWindows {
-    @(Get-Process python -ErrorAction SilentlyContinue |
-        Where-Object { $_.MainWindowTitle -eq $viewerTitle } |
-        ForEach-Object { [IntPtr]$_.MainWindowHandle })
-}
-function Get-ViewerCommandLines {
-    @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -like '*iw3.desktop*--local-viewer*' } |
-        ForEach-Object { $_.CommandLine })
-}
-function Get-Arg($cmdLine, $name) {
-    if ($cmdLine -match "--$name\s+(\S+)") { return $Matches[1] }
+# ---- the 3D host (iw3-3d-host.py): control file out, status file in ----
+# rev counts the writes of the control file; the host echoes the last one it has seen
+$script:rev = 0
+try {
+    $c = Get-Content $controlPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($c.rev) { $script:rev = [int]$c.rev }
+} catch { }
+$script:wantOn = $false        # 3D should be on
+$script:hostProc = $null       # host process (the cmd.exe around iw3-3d-host.bat, or python)
+$script:status = $null         # last status of the host
+$script:stopAt = 0             # when 3D was turned off (a host that does not react gets ended)
+$script:relaunched = $false
+
+function Read-HostStatus {
+    if (-not (Test-Path $statusPath)) { return $null }
+    for ($i = 0; $i -lt 3; $i++) {
+        try { return (Get-Content $statusPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json) }
+        catch { Start-Sleep -Milliseconds 20 }   # being replaced just now
+    }
     return $null
 }
-function Get-WindowArg($cmdLine) {
-    if ($cmdLine -match '--window-name\s+"([^"]*)"') { return $Matches[1] }
-    return $null
+function Test-HostAlive {
+    if ($script:hostProc) {
+        if (-not $script:hostProc.HasExited) { return $true }
+        $script:hostProc = $null
+    }
+    # also one started before this panel (closed with "退出面板" while 3D was on)
+    $st = $script:status
+    if ($st -and $st.pid -and $st.state -ne 'exited') {
+        $p = Get-Process -Id ([int]$st.pid) -ErrorAction SilentlyContinue
+        if ($p -and $p.ProcessName -eq 'python') { $script:hostProc = $p; return $true }
+    }
+    return $false
 }
-# tail of the iw3 log: latest FPS numbers and the last error line
-function Read-LogTail {
-    $result = @{ Fps = $null; Capacity = $null; Error = $null }
-    if (-not (Test-Path $logPath)) { return $result }
+function Start-Host {
+    Remove-Item $statusPath -Force -ErrorAction SilentlyContinue
+    $script:status = $null
+    # outer quotes: cmd /c strips the first and last quote and keeps the rest intact
+    $script:hostProc = Start-Process -FilePath $env:ComSpec -ArgumentList '/c', "`"`"$hostBat`"`"" -WindowStyle Hidden -PassThru
+}
+function Stop-HostProcess {
+    # last resort for a host that does not react: end it, and the cmd.exe around it
+    $st = Read-HostStatus
+    if ($st -and $st.pid) { Stop-Process -Id ([int]$st.pid) -Force -ErrorAction SilentlyContinue }
+    if ($script:hostProc -and -not $script:hostProc.HasExited) { & taskkill.exe /T /F /PID $script:hostProc.Id 2>&1 | Out-Null }
+    $script:hostProc = $null
+}
+# the monitor the 3D picture covers: the primary one, unless the video is on the primary and there
+# is another monitor (the viewer must not capture itself); with window capture always the primary
+function Get-ViewerScreen($capIndex) {
+    $screens = [System.Windows.Forms.Screen]::AllScreens
+    $target = [System.Windows.Forms.Screen]::PrimaryScreen
+    if ($settings.Source -ne 'window' -and $capIndex -ge 0 -and $capIndex -lt $screens.Count -and
+        $screens[$capIndex].Primary -and $screens.Count -gt 1) {
+        $target = @($screens | Where-Object { -not $_.Primary })[0]
+    }
+    return $target.DeviceName
+}
+function Write-Control {
+    $script:rev++
+    $cap = Resolve-CaptureMonitor $script:monitors $settings.MonitorId
+    $capIndex = if ($cap) { [int]$cap.Index } else { 0 }
+    $win = $null
+    if ($settings.Source -eq 'window') {
+        # the picked window; when it is gone the host says so (rather than capture a monitor)
+        $w = Resolve-CaptureWindow $script:windowList
+        $win = if ($w) { [ordered]@{ hwnd = [int64]$w.Handle; title = [string]$w.Title } }
+               else { [ordered]@{ hwnd = 0; title = [string]$settings.WindowTitle } }
+    }
+    $data = [ordered]@{
+        rev = $script:rev; on = $script:wantOn
+        model = $settings.Model; divergence = [double]$settings.Divergence; fps = [int]$settings.Fps
+        detail = $settings.Detail; compile = [bool]($settings.Compile -and $capture -eq 'wc_cuda' -and (Test-CompileReady))
+        capture = $capture; monitor = $capIndex; window = $win
+        viewer = [ordered]@{ screen = (Get-ViewerScreen $capIndex) }
+        idle_exit_sec = 300
+    }
+    $json = $data | ConvertTo-Json -Depth 4 -Compress
+    $tmp = "$controlPath.tmp"
+    [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+    for ($i = 0; $i -lt 10; $i++) {
+        try {
+            # [NullString]: a plain $null would reach .NET as "" (an invalid backup path)
+            if (Test-Path $controlPath) { [System.IO.File]::Replace($tmp, $controlPath, [NullString]::Value) }
+            else { [System.IO.File]::Move($tmp, $controlPath) }
+            return
+        } catch { Start-Sleep -Milliseconds 20 }   # the host is reading it just now
+    }
+    throw '没能写入 iw3-3d-control.json'
+}
+# a setting changed: save it, and hand it to a running 3D picture (applied there right away)
+function Push-Settings {
+    Save-Settings
+    if ($script:wantOn) { Write-Control }
+}
+# last error-looking line of the host log (for a host that ended without a word)
+function Read-LogError {
+    if (-not (Test-Path $logPath)) { return $null }
     try {
         $fs = [System.IO.File]::Open($logPath, 'Open', 'Read', 'ReadWrite, Delete')
         try {
@@ -291,25 +364,23 @@ function Read-LogTail {
             $buf = New-Object byte[] ($len - $start)
             $read = $fs.Read($buf, 0, $buf.Length)
         } finally { $fs.Dispose() }
-        # python writes UTF-8 (PYTHONUTF8=1 in the bat); cmd's own messages are in the ANSI
-        # code page (GBK here) - fall back to that when the bytes are not valid UTF-8
-        try {
-            $text = (New-Object System.Text.UTF8Encoding($false, $true)).GetString($buf, 0, $read)
-        } catch {
-            $text = [System.Text.Encoding]::Default.GetString($buf, 0, $read)
-        }
-    } catch { return $result }
+        $text = [System.Text.Encoding]::UTF8.GetString($buf, 0, $read)   # python writes UTF-8 (PYTHONUTF8=1)
+    } catch { return $null }
     # @(): with a single line the pipeline would hand back a bare string and $lines[0] a char
     $lines = @($text -split "[\r\n]+" | Where-Object { $_.Trim() })
     for ($i = $lines.Count - 1; $i -ge 0; $i--) {
-        if ($lines[$i] -match 'Estimated FPS = ([\d.]+).*?Streaming FPS = ([\d.]+)') {
-            $result.Capacity = [double]$Matches[1]; $result.Fps = [double]$Matches[2]; break
-        }
+        if ($lines[$i] -match '(Error|Exception|failed)') { return $lines[$i].Trim() }
     }
-    for ($i = $lines.Count - 1; $i -ge 0; $i--) {
-        if ($lines[$i] -match '(Error|Exception|Traceback|failed)') { $result.Error = $lines[$i].Trim(); break }
+    return $null
+}
+function Get-HostErrorText($st) {
+    switch ([string]$st.error_code) {
+        'window_not_found' { return '没找到要抓的窗口：先打开播放器，在「单个窗口」里重新选中它。' }
+        'window_minimized' { return '要抓的窗口最小化了，抓不到画面：先把它还原。' }
+        'stuck' { return 'iw3 切换时卡住了，已经退出，再开一次试试。' }
+        'bad_args' { return "iw3 不接受这些参数（详见日志）：$($st.error)" }
     }
-    return $result
+    return "iw3 出错了：$($st.error)"
 }
 
 # ---- window (XAML) ----
@@ -420,31 +491,6 @@ function Read-LogTail {
       </Setter>
     </Style>
 
-    <Style x:Key="Secondary" TargetType="Button">
-      <Setter Property="Foreground" Value="#E9EAEE"/>
-      <Setter Property="FontSize" Value="14"/>
-      <Setter Property="Cursor" Value="Hand"/>
-      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
-      <Setter Property="Template">
-        <Setter.Value>
-          <ControlTemplate TargetType="Button">
-            <Border x:Name="bd" CornerRadius="12" Background="#2A2C31" BorderBrush="{StaticResource Accent}"
-                    BorderThickness="1.5" Padding="18,12">
-              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
-            </Border>
-            <ControlTemplate.Triggers>
-              <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="bd" Property="Background" Value="#33363D"/>
-              </Trigger>
-              <Trigger Property="IsEnabled" Value="False">
-                <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
-              </Trigger>
-            </ControlTemplate.Triggers>
-          </ControlTemplate>
-        </Setter.Value>
-      </Setter>
-    </Style>
-
     <Style x:Key="Link" TargetType="Button">
       <Setter Property="Foreground" Value="{StaticResource Accent}"/>
       <Setter Property="Cursor" Value="Hand"/>
@@ -504,6 +550,7 @@ function Read-LogTail {
     </Style>
   </Window.Resources>
 
+  <ScrollViewer VerticalScrollBarVisibility="Auto">
   <StackPanel Margin="24,20,24,20">
 
     <!-- header -->
@@ -545,32 +592,19 @@ function Read-LogTail {
       </Grid>
     </Border>
 
-    <!-- main actions -->
-    <Grid Margin="0,16,0,0">
-      <Grid.ColumnDefinitions>
-        <ColumnDefinition Width="*"/>
-        <ColumnDefinition Width="Auto"/>
-      </Grid.ColumnDefinitions>
-      <Button x:Name="ToggleBtn" Style="{StaticResource Primary}">
-        <StackPanel Orientation="Horizontal">
-          <TextBlock x:Name="ToggleIcon" Text="&#xE768;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
-                     FontSize="16" VerticalAlignment="Center" Margin="0,1,10,0"/>
-          <TextBlock x:Name="ToggleText" Text="开启 3D" VerticalAlignment="Center"/>
-        </StackPanel>
-      </Button>
-      <Button x:Name="ApplyBtn" Grid.Column="1" Style="{StaticResource Secondary}" Margin="10,0,0,0" Visibility="Collapsed">
-        <StackPanel Orientation="Horizontal">
-          <TextBlock Text="&#xE72C;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="14"
-                     VerticalAlignment="Center" Margin="0,1,8,0"/>
-          <TextBlock Text="应用更改" VerticalAlignment="Center"/>
-        </StackPanel>
-      </Button>
-    </Grid>
+    <!-- main action (changes below apply to a running 3D picture right away) -->
+    <Button x:Name="ToggleBtn" Style="{StaticResource Primary}" Margin="0,16,0,0">
+      <StackPanel Orientation="Horizontal">
+        <TextBlock x:Name="ToggleIcon" Text="&#xE768;" FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets"
+                   FontSize="16" VerticalAlignment="Center" Margin="0,1,10,0"/>
+        <TextBlock x:Name="ToggleText" Text="开启 3D" VerticalAlignment="Center"/>
+      </StackPanel>
+    </Button>
 
     <!-- model -->
     <Grid Margin="0,22,0,0">
       <TextBlock Text="画质" Style="{StaticResource SectionTitle}"/>
-      <TextBlock Text="越清晰越吃显卡 · 帧数为 RTX 5090 实测，仅供参考" HorizontalAlignment="Right" FontSize="11"
+      <TextBlock Text="越清晰越吃显卡 · 帧数为 RTX 5090 + 164 Hz 屏实测，仅供参考" HorizontalAlignment="Right" FontSize="11"
                  Foreground="{StaticResource Faint}" Margin="0,2,4,0"/>
     </Grid>
     <UniformGrid x:Name="ModelGrid" Columns="3" Margin="-4,0,-4,0"/>
@@ -596,7 +630,7 @@ function Read-LogTail {
       <WrapPanel x:Name="WindowPanel" Margin="-4,0,-4,0"/>
       <Grid Margin="0,4,0,0">
         <TextBlock TextWrapping="Wrap" FontSize="11" Foreground="{StaticResource Faint}" Margin="0,0,150,0"
-                   Text="只有一块屏也能用 · 播放器最好全屏或最大化，别最小化 · 开始后改了窗口大小要点「应用更改」"/>
+                   Text="只有一块屏也能用 · 播放器最好全屏或最大化，别最小化 · 改了窗口大小会自动跟上"/>
         <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top">
           <Button x:Name="WinMore" Style="{StaticResource Link}" Content="显示全部" FontSize="12" Margin="0,0,14,0"/>
           <Button x:Name="WinRefresh" Style="{StaticResource Link}" Content="刷新列表" FontSize="12"/>
@@ -630,6 +664,27 @@ function Read-LogTail {
     </Grid>
     <WrapPanel x:Name="FpsPanel" Margin="-4,0,-4,0"/>
 
+    <!-- depth detail + compile speed-up -->
+    <Grid Margin="0,18,0,0">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+      </Grid.ColumnDefinitions>
+      <StackPanel>
+        <TextBlock Text="深度精度" Style="{StaticResource SectionTitle}"/>
+        <UniformGrid x:Name="DetailPanel" Columns="3" Margin="-4,0,-4,0"/>
+      </StackPanel>
+      <StackPanel Grid.Column="1" Margin="18,0,0,0">
+        <TextBlock Text="编译加速" Style="{StaticResource SectionTitle}"/>
+        <WrapPanel x:Name="CompilePanel" Margin="-4,0,-4,0"/>
+      </StackPanel>
+    </Grid>
+    <Grid Margin="0,4,0,0">
+      <TextBlock x:Name="PerfHint" FontSize="11" Foreground="{StaticResource Faint}" TextWrapping="Wrap" Margin="0,0,40,0"/>
+      <Button x:Name="CompileInstall" Style="{StaticResource Link}" Content="安装" FontSize="11"
+              HorizontalAlignment="Right" VerticalAlignment="Top" Visibility="Collapsed"/>
+    </Grid>
+
     <!-- footer -->
     <Border Height="1" Background="{StaticResource Line}" Margin="0,20,0,14"/>
     <WrapPanel x:Name="HotkeyPanel"/>
@@ -643,13 +698,17 @@ function Read-LogTail {
       </StackPanel>
     </Grid>
   </StackPanel>
+  </ScrollViewer>
 </Window>
 '@
 $window = [System.Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
+$window.MaxHeight = [System.Windows.SystemParameters]::WorkArea.Height   # scrolls on a low screen
 $ui = @{}
 foreach ($n in 'StatusDot', 'StatusText', 'FpsBox', 'FpsText', 'CapText', 'WarnBar', 'WarnText', 'ErrorBar',
-               'ErrorText', 'ErrorClose', 'ToggleBtn', 'ToggleIcon', 'ToggleText', 'ApplyBtn', 'ModelGrid',
-               'MonitorPanel', 'MonitorBox', 'WindowBox', 'WindowPanel', 'WinRefresh', 'WinMore', 'SrcMonitor', 'SrcWindow', 'DivText', 'DivSlider', 'FpsPanel', 'HotkeyPanel', 'HintText', 'LogBtn', 'DownloadBtn') {
+               'ErrorText', 'ErrorClose', 'ToggleBtn', 'ToggleIcon', 'ToggleText', 'ModelGrid',
+               'MonitorPanel', 'MonitorBox', 'WindowBox', 'WindowPanel', 'WinRefresh', 'WinMore', 'SrcMonitor', 'SrcWindow',
+               'DivText', 'DivSlider', 'FpsPanel', 'DetailPanel', 'CompilePanel', 'PerfHint', 'CompileInstall',
+               'HotkeyPanel', 'HintText', 'LogBtn', 'DownloadBtn') {
     $ui[$n] = $window.FindName($n)
 }
 $iconPath = Join-Path $nunifPkg 'nunif\iw3\desktop\icon.ico'
@@ -696,7 +755,7 @@ foreach ($m in $models) {
     $st = New-Text $stars 13 '#FFC857'
     $st.Margin = '0,5,0,0'
     [void]$sp.Children.Add($st)
-    $fps = New-Text $m.Fps 12 '#B5B7BF'
+    $fps = New-Text (Get-FpsText $m) 12 '#B5B7BF'
     $fps.Margin = '0,3,0,0'
     [void]$sp.Children.Add($fps)
     $idt = New-Text $m.Id 10 '#6B6E78'
@@ -762,9 +821,64 @@ foreach ($v in $fpsChoices) {
     [void]$ui.FpsPanel.Children.Add($rb)
     $fpsChips[[string]$v] = $rb
 }
-function Get-SelectedFps {
-    foreach ($rb in $fpsChips.Values) { if ($rb.IsChecked) { return [int]$rb.Tag } }
-    return 60
+
+# depth detail chips: input size of the depth model (iw3's default is "standard")
+$detailInfo = [ordered]@{
+    low      = @('省电', '细节少一些，显卡少用约 1/4')
+    standard = @('标准', 'iw3 的默认值')
+    high     = @('精细', '物体边缘的 3D 更干净，显卡多用约 2/3')
+}
+$detailChips = [ordered]@{}
+foreach ($k in $detailInfo.Keys) {
+    $rb = New-Object System.Windows.Controls.RadioButton
+    $rb.Style = $window.FindResource('Chip')
+    $rb.GroupName = 'detail'
+    $rb.Tag = $k
+    $t = New-Text $detailInfo[$k][0] 13 '#F2F3F5' 'SemiBold'
+    $t.HorizontalAlignment = 'Center'
+    $rb.Content = $t
+    $rb.ToolTip = $detailInfo[$k][1]
+    $rb.IsChecked = ($k -eq $settings.Detail)
+    [void]$ui.DetailPanel.Children.Add($rb)
+    $detailChips[$k] = $rb
+}
+
+# compile speed-up chips (off / on)
+$compileChips = [ordered]@{}
+foreach ($v in @($false, $true)) {
+    $rb = New-Object System.Windows.Controls.RadioButton
+    $rb.Style = $window.FindResource('Chip')
+    $rb.GroupName = 'compile'
+    $rb.Tag = $v
+    $rb.MinWidth = 76
+    $t = New-Text $(if ($v) { '开启' } else { '关闭' }) 13 '#F2F3F5' 'SemiBold'
+    $t.HorizontalAlignment = 'Center'
+    $rb.Content = $t
+    $rb.IsChecked = ($v -eq [bool]$settings.Compile)
+    [void]$ui.CompilePanel.Children.Add($rb)
+    $compileChips[[string]$v] = $rb
+}
+$script:compileReady = $null
+function Update-CompileAvailability {
+    $ready = ($capture -eq 'wc_cuda') -and (Test-CompileReady)
+    if ($ready -eq $script:compileReady) { return }
+    $script:compileReady = $ready
+    foreach ($rb in $compileChips.Values) {
+        $rb.IsEnabled = $ready
+        $rb.Opacity = if ($ready) { 1.0 } else { 0.55 }
+    }
+    $ui.CompileInstall.Visibility = if (-not $ready -and $capture -eq 'wc_cuda' -and (Test-Path $compileInstaller)) { 'Visible' } else { 'Collapsed' }
+    if (-not $ready -and $settings.Compile) { $compileChips['False'].IsChecked = $true }
+    Update-PerfHint
+}
+# the line under depth detail / compile speed-up explains the current choice
+function Update-PerfHint {
+    $text = "$($detailInfo[$settings.Detail][0])：$($detailInfo[$settings.Detail][1])"
+    if ($capture -ne 'wc_cuda') { $text += ' · 编译加速需要 NVIDIA 显卡' }
+    elseif (-not $script:compileReady) { $text += ' · 编译加速要先装编译组件' }
+    elseif ($settings.Compile) { $text += ' · 加速已开：每帧省 2~4 成时间，第一次启动要多等 20~50 秒编译' }
+    else { $text += ' · 编译加速：每帧省 2~4 成时间，第一次启动要多等 20~50 秒编译' }
+    $ui.PerfHint.Text = $text
 }
 
 # ---- tray icon (WinForms NotifyIcon works under the WPF dispatcher) ----
@@ -780,7 +894,7 @@ $miStatus.Enabled = $false
 [void]$menu.Items.Add('-')
 $miModels = @{}
 foreach ($m in $models) {
-    $mi = New-Object System.Windows.Forms.ToolStripMenuItem("$($m.Name)　$($m.Fps)")
+    $mi = New-Object System.Windows.Forms.ToolStripMenuItem("$($m.Name)　$(Get-FpsText $m)")
     $mi.Tag = $m.Id
     [void]$menu.Items.Add($mi)
     $miModels[$m.Id] = $mi
@@ -792,15 +906,11 @@ $miExit = $menu.Items.Add('退出面板（3D 画面保持运行）')
 $tray.ContextMenuStrip = $menu
 
 # ---- state ----
-$script:launcher = $null          # launcher process while starting / switching
-$script:launchModel = $null
-$script:viewerCount = 0
-$script:viewerInfo = $null        # @{ Model; Divergence; Monitor } of the running viewer
-$script:userStopping = $false     # a viewer disappearing now is expected, not a crash
-$script:stopping = $false         # WM_CLOSE sent, waiting for the viewer to go away
-$script:stopAt = 0
-$script:pendingApply = $false     # model changed while launching: apply when the launch ends
 $script:exiting = $false
+$script:tick = 0
+$script:runningModel = $null      # model of the running picture (a balloon when it changes)
+$script:slowKey = ''
+$script:slowTicks = 0
 $script:hotkeyProblems = @()
 $script:hk = @{ 1 = 'Ctrl+Alt+3'; 2 = 'Ctrl+Alt+M'; 3 = 'Ctrl+Alt+P' }
 $script:monitors = @()
@@ -819,7 +929,6 @@ function Set-Error($text) {
         $ui.ErrorBar.Visibility = 'Collapsed'
     }
 }
-function Test-Starting { return ($script:launcher -and -not $script:launcher.HasExited) }
 
 # monitor chips
 function Update-MonitorList {
@@ -844,8 +953,7 @@ function Update-MonitorList {
             param($sender, $e)
             if ($script:filling) { return }
             $settings.MonitorId = [string]$sender.Tag
-            Save-Settings
-            Update-Status
+            Invoke-Safe { Push-Settings }
         })
         [void]$ui.MonitorPanel.Children.Add($rb)
     }
@@ -902,8 +1010,7 @@ function Update-WindowList {
             if ($script:filling) { return }
             $settings.WindowTitle = [string]$sender.Tag.Title
             $settings.WindowProc = [string]$sender.Tag.Proc
-            Save-Settings
-            Update-Status
+            Invoke-Safe { Push-Settings }
         })
         [void]$ui.WindowPanel.Children.Add($rb)
     }
@@ -918,48 +1025,26 @@ function Set-Source($src) {
 }
 
 function Start-Viewer {
-    if (Test-Starting) { Show-Balloon '正在启动，请稍等……'; return }
     if (-not $nunifInstalled) {
         Set-Error '还没安装 iw3：请先双击 install.bat，装好后重新打开面板。'
         return
     }
-    $settings.Model = Get-SelectedModel
-    $settings.Divergence = Get-Divergence
-    $settings.Fps = Get-SelectedFps
     Update-MonitorList                                    # monitors may have changed since
-    $cap = Resolve-CaptureMonitor $script:monitors $settings.MonitorId
     $win = $null
     if ($settings.Source -eq 'window') {
         Update-WindowList
         $win = Resolve-CaptureWindow $script:windowList
         if (-not $win) { Set-Error '没找到要抓的窗口：先打开播放器，在「单个窗口」里选中它。'; return }
         if ($win.Minimized) { Set-Error "「$($win.Proc)」最小化了，抓不到画面：先把它还原。"; return }
-        if ($win.Title.Contains('"')) { Set-Error '这个窗口的标题里有英文双引号，没法传给 iw3，换个窗口或改用整块屏幕。'; return }
         $settings.WindowTitle = $win.Title
         $settings.WindowProc = $win.Proc
     }
     Save-Settings
-    $div = ('{0:0.0}' -f $settings.Divergence)
-    $psArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
-                '-File', "`"$root\iw3-3d-launch.ps1`"", '-Quiet',
-                '-Model', $settings.Model, '-Monitor', "$($cap.Index)", '-Divergence', $div,
-                '-LogFile', "`"$logPath`"", '-Capture', $capture, '-Fps', "$($settings.Fps)")
     Set-Error $null
-    $script:userStopping = ($script:viewerCount -gt 0)   # the launcher closes the old viewer itself
-    $script:launchModel = $settings.Model
-    # the window title goes through the environment (inherited by the launcher and the bat):
-    # no quoting problems with titles that contain & % ^ or spaces
-    $env:IW3_WINDOW_NAME = if ($win) { $win.Title } else { $null }
-    # cut the title bar and borders off: only the content of the window is captured
-    $env:IW3_WINDOW_CROP = $null
-    if ($win) {
-        $c = [P32]::ClientCrop($win.Handle)
-        $env:IW3_WINDOW_CROP = "--crop-top $($c[0]) --crop-left $($c[1]) --crop-right $($c[2]) --crop-bottom $($c[3])"
-    }
-    try {
-        $script:launcher = Start-Process -FilePath 'powershell.exe' -ArgumentList $psArgs -WindowStyle Hidden -PassThru
-    } finally { $env:IW3_WINDOW_NAME = $null; $env:IW3_WINDOW_CROP = $null }
-    $script:launchWindow = if ($win) { @{ Handle = $win.Handle; Size = $win.Size } } else { $null }
+    $script:wantOn = $true
+    $script:relaunched = $false
+    Write-Control
+    if (-not (Test-HostAlive)) { Start-Host }
     if ($win) {
         Show-Balloon "正在启动：$(Get-ModelName $settings.Model) · 抓取 $($win.Proc)"
     } elseif ($script:monitors.Count -le 1) {
@@ -967,49 +1052,28 @@ function Start-Viewer {
     } else {
         Show-Balloon "正在启动：$(Get-ModelName $settings.Model)"
     }
-    Update-Status
 }
 function Stop-Viewer {
-    $wins = @(Get-ViewerWindows)
-    if ($wins.Count -eq 0) { return }
-    $script:userStopping = $true
-    $script:stopping = $true
+    $script:wantOn = $false
     $script:stopAt = [Environment]::TickCount
-    foreach ($w in $wins) {
-        [P32]::PostMessage($w, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null   # WM_CLOSE
-    }
-    Show-Balloon '正在关闭 3D……'
+    Write-Control
 }
 function Switch-ToggleViewer {
-    if (Test-Starting) { Show-Balloon '正在启动，请稍等……'; return }
-    if ($script:stopping) { Show-Balloon '正在关闭，请稍等……'; return }
-    if ($script:viewerCount -gt 0) { Stop-Viewer }
-    else { Start-Viewer }
+    if ($script:wantOn) { Stop-Viewer } else { Start-Viewer }
 }
-function Select-Model($id, [bool]$apply) {
+function Select-Model($id) {
     if (-not (Test-ModelAvailable $id)) {
         Show-Balloon "$(Get-ModelName $id) 还没下载，请先运行「下载高清模型」。" 'Warning'
         return
     }
-    $cards[$id].IsChecked = $true
-    $settings.Model = $id
-    Save-Settings
-    if (-not $apply) { return }
-    if (Test-Starting) {
-        # cannot switch in the middle of a launch: do it as soon as the launch ends
-        $script:pendingApply = $true
-        Show-Balloon "启动完成后切换到：$(Get-ModelName $id)"
-    } else {
-        Start-Viewer
-    }
+    $cards[$id].IsChecked = $true   # its Checked handler saves it and hands it to a running picture
 }
 function Select-NextModel {
     $ids = @($models | Where-Object { Test-ModelAvailable $_.Id } | ForEach-Object { $_.Id })
     $cur = [Array]::IndexOf($ids, (Get-SelectedModel))
     $next = $ids[($cur + 1) % $ids.Count]
-    $running = ($script:viewerCount -gt 0) -or (Test-Starting)
-    Select-Model $next $running
-    if (-not $running) { Show-Balloon "已选：$(Get-ModelName $next)（按 $($script:hk[1]) 开启）" }
+    Select-Model $next
+    if (-not $script:wantOn) { Show-Balloon "已选：$(Get-ModelName $next)（按 $($script:hk[1]) 开启）" }
 }
 function Show-Panel {
     $window.Show()
@@ -1018,172 +1082,138 @@ function Show-Panel {
     $h = (New-Object System.Windows.Interop.WindowInteropHelper $window).Handle
     [P32]::SetForegroundWindow($h) | Out-Null
 }
-# do the settings on screen differ from what the running viewer uses?
-function Test-SettingsChanged {
-    $info = $script:viewerInfo
-    if (-not $info) { return $false }
-    if ($info.Model -ne (Get-SelectedModel)) { return $true }
-    if ($info.Divergence -and [Math]::Abs([double]$info.Divergence - (Get-Divergence)) -gt 0.01) { return $true }
-    if ($info.Fps -and [int]$info.Fps -ne (Get-SelectedFps)) { return $true }
-    if ($settings.Source -eq 'window') {
-        if (-not $info.Window) { return $true }
-        if (Test-WindowResized) { return $true }
-        $w = Resolve-CaptureWindow $script:windowList
-        if (-not $w) { return $false }
-        # same window = same handle (its title may have changed since, e.g. the next video)
-        if ($script:launchWindow) { return ($w.Handle -ne $script:launchWindow.Handle) }
-        return ($w.Title -ne $info.Window)
-    }
-    if ($info.Window) { return $true }
-    $cap = Resolve-CaptureMonitor $script:monitors $settings.MonitorId
-    if ($null -ne $info.Monitor -and $cap -and [int]$info.Monitor -ne $cap.Index) { return $true }
-    return $false
-}
-
-# iw3 fixes the capture size at start: a resized window would be cropped or padded
-$script:launchWindow = $null
-$script:resizeWarn = $false
-function Test-WindowResized {
-    $lw = $script:launchWindow
-    if (-not $lw -or -not $script:viewerInfo -or -not $script:viewerInfo.Window) { return $false }
-    if (-not [P32]::IsWindow($lw.Handle) -or [P32]::IsIconic($lw.Handle)) { return $false }
-    return ([P32]::WindowSize($lw.Handle) -ne $lw.Size)
-}
 
 function Update-Status {
-    Update-ModelAvailability
-    # monitors changed (e.g. VD connected)? rebuild the list, keeping the remembered monitor
-    if ((Get-MonitorSignature (Get-Monitors)) -ne $script:monSignature) { Update-MonitorList }
+    $script:tick++
+    if ($script:tick % 3 -eq 1) {
+        Update-ModelAvailability
+        Update-CompileAvailability
+        # monitors changed (e.g. VD connected)? rebuild the list, keeping the remembered monitor
+        if ((Get-MonitorSignature (Get-Monitors)) -ne $script:monSignature) { Update-MonitorList }
+    }
 
-    $starting = Test-Starting
-    $applyNow = $false
-    # launcher just finished: report the result
-    if ($script:launcher -and -not $starting) {
-        $code = $script:launcher.ExitCode
-        $script:launcher = $null
-        $script:userStopping = $false
-        if ($code -eq 0 -and @(Get-ViewerWindows).Count -eq 0) { $code = 4 }   # died right after starting
-        if ($code -ne 0) {
-            $msg = switch ($code) {
-                2 { '旧的 3D 窗口没能关掉。' }
-                3 { '5 分钟内没等到 3D 窗口，已经停掉这次启动。' }
-                4 { 'iw3 启动时就退出了。' }
-                default { "启动器出错（代码 $code）。" }
+    $st = Read-HostStatus
+    $script:status = $st
+    $alive = Test-HostAlive
+    $state = if ($st) { [string]$st.state } else { '' }
+    $acked = $st -and ([int]$st.rev -eq $script:rev)     # the host has seen our latest word
+
+    # the host ended the 3D picture itself (closed by hand, window gone, error) or went away
+    if ($script:wantOn) {
+        $msg = $null
+        if ($state -eq 'error' -or ($acked -and $state -eq 'idle')) {
+            $script:wantOn = $false
+            if ($st.error) { $msg = Get-HostErrorText $st }
+            elseif ($st.notice -eq 'window_gone') { Show-Balloon '播放器窗口关掉了，3D 已经停止。' }
+            Write-Control                                   # the control file says "off" again
+        } elseif (-not $alive) {
+            if ($state -eq 'exited' -and -not $acked -and -not $script:relaunched) {
+                # it was just closing down after being idle for a while: start it again
+                $script:relaunched = $true
+                Start-Host
+                $alive = $true
+            } else {
+                $script:wantOn = $false
+                $msg = if ($st) { '3D 进程意外退出了。' } else { '3D 进程没能启动。' }
+                $err = Read-LogError
+                if ($err) { $msg += " $err" }
+                Write-Control
             }
-            # code 2 never started iw3, so the log belongs to the old viewer: do not quote it
-            if ($code -ne 2) {
-                $log = Read-LogTail
-                if ($log.Error) { $msg += " $($log.Error)" }
-            }
-            Set-Error "启动失败：$msg"
-            Show-Balloon "启动失败：$msg" 'Error'
-            $script:pendingApply = $false
-        } else {
-            if ($script:pendingApply -and (Get-SelectedModel) -ne $script:launchModel) { $applyNow = $true }
-            else { Show-Balloon "3D 已开启：$(Get-ModelName $script:launchModel)" }
-            $script:pendingApply = $false
         }
+        if ($msg) { Set-Error $msg; Show-Balloon $msg 'Error' }
     }
 
-    $count = @(Get-ViewerWindows).Count
-    if ($script:stopping -and ($count -eq 0 -or ([Environment]::TickCount - $script:stopAt) -gt 15000)) {
-        $script:stopping = $false
-    }
-    if ($count -ne $script:viewerCount) {
-        if ($count -gt 0) {
-            $cl = @(Get-ViewerCommandLines) | Select-Object -First 1
-            $script:viewerInfo = @{
-                Model = (Get-Arg $cl 'depth-model'); Divergence = (Get-Arg $cl 'divergence'); Monitor = (Get-Arg $cl 'monitor-index')
-                Fps = (Get-Arg $cl 'stream-fps')
-                Window = (Get-WindowArg $cl)
-            }
-        } else {
-            # viewer gone without us stopping it -> it crashed or was closed by hand
-            if ($script:viewerCount -gt 0 -and -not $script:userStopping -and -not $starting) {
-                $log = Read-LogTail
-                if ($log.Error) { Set-Error "3D 画面意外退出：$($log.Error)"; Show-Balloon '3D 画面意外退出了' 'Error' }
-            }
-            $script:viewerInfo = $null
-            if (-not $starting) { $script:userStopping = $false }
-        }
-        $script:viewerCount = $count
+    $running = $script:wantOn -and $alive -and $state -eq 'running'
+    $starting = $script:wantOn -and -not $running
+    $stopping = -not $script:wantOn -and $alive -and @('starting', 'loading', 'switching', 'running') -contains $state
+    if ($stopping -and $script:stopAt -ne 0 -and ([Environment]::TickCount - $script:stopAt) -gt 20000) {
+        Stop-HostProcess                                    # it does not react: end it
+        $stopping = $false
     }
 
-    $running = $count -gt 0
-    $busy = $starting -or $script:stopping
-    if ($starting) {
-        $ui.StatusDot.Fill = Brush '#F5B84A'
-        $ui.StatusText.Text = "正在启动 · $(Get-ModelName $script:launchModel)"
-        $trayText = '正在启动……'
-    } elseif ($script:stopping) {
-        $ui.StatusDot.Fill = Brush '#F5B84A'
-        $ui.StatusText.Text = '正在关闭……'
-        $trayText = '正在关闭……'
-    } elseif ($running) {
-        $info = $script:viewerInfo
+    if ($running) {
         $ui.StatusDot.Fill = Brush '#3DD68C'
-        $text = "运行中 · $(Get-ModelName $info.Model)"
-        if ($info.Divergence) { $text += " · 强度 $($info.Divergence)" }
-        if ($info.Fps) { $text += " · 上限 $(Get-FpsLabel $info.Fps)" }
-        if ($info.Window) { $text += ' · 抓窗口' }
-        if ($count -gt 1) { $text += " · $count 个实例" }
-        $ui.StatusText.Text = $text
-        $trayText = "运行中：$(Get-ModelName $info.Model)"
+        $text = "运行中 · $(Get-ModelName $st.model) · 强度 $('{0:0.0}' -f [double]$st.divergence) · 上限 $(Get-FpsLabel $st.fps_cap)"
+        if ($st.source -eq 'window') { $text += ' · 抓窗口' }
+        if ($st.compile) { $text += ' · 加速' }
+        $trayText = "运行中：$(Get-ModelName $st.model)"
+        if ($script:runningModel -ne $st.model) {
+            Show-Balloon $(if ($script:runningModel) { "已切换：$(Get-ModelName $st.model)" } else { "3D 已开启：$(Get-ModelName $st.model)" })
+            $script:runningModel = $st.model
+        }
     } else {
-        $ui.StatusDot.Fill = Brush '#6B6E78'
-        $ui.StatusText.Text = '未运行'
-        $trayText = '未运行'
-    }
-
-    # FPS from the log while running
-    if ($running -and -not $busy) {
-        $log = Read-LogTail
-        if ($null -ne $log.Fps) {
-            $ui.FpsText.Text = ('{0:0}' -f $log.Fps)
-            $ui.FpsText.Foreground = Brush $(if ($log.Fps -ge 40) { '#3DD68C' } elseif ($log.Fps -ge 24) { '#F5C26B' } else { '#FF8A8A' })
-            $ui.CapText.Text = ('处理能力约 {0:0} 帧 · 画面不动时会变低' -f $log.Capacity)
-            $trayText += (' · {0:0} 帧' -f $log.Fps)
+        if (-not $starting) { $script:runningModel = $null }
+        $ui.StatusDot.Fill = Brush $(if ($starting -or $stopping) { '#F5B84A' } else { '#6B6E78' })
+        if ($starting) {
+            $name = Get-ModelName $settings.Model
+            $text = '正在启动……'
+            if ($acked -and $st.download) {
+                $pct = if ([double]$st.download.total -gt 0) { [int](100 * [double]$st.download.done / [double]$st.download.total) } else { 0 }
+                $text = "正在下载模型 · $name · $pct%"
+            } elseif ($acked -and $st.phase -eq 'compiling') {
+                $text = "正在编译加速 · $name（第一次要 20~50 秒）"
+            } elseif ($acked -and $state -eq 'switching') {
+                $text = "正在切换 · $name（画面先保持不变）"
+            } elseif ($acked -and $state -eq 'loading') {
+                $text = "正在加载 · $name"
+            }
+        } elseif ($stopping) {
+            $text = '正在关闭……'
         } else {
+            $text = '未运行'
+        }
+        $trayText = $text
+    }
+    $ui.StatusText.Text = $text
+
+    # FPS of the running picture
+    if ($running -and $null -ne $st.fps_out) {
+        $out = [double]$st.fps_out
+        $src = [double]$st.fps_src
+        if ($out -lt 1 -and $src -lt 1) {
             $ui.FpsText.Text = '—'
-            $ui.CapText.Text = '等待数据……'
+            $ui.FpsText.Foreground = Brush '#9A9CA5'
+            $ui.CapText.Text = '画面没变化 · 有变化才处理'
+        } else {
+            $ui.FpsText.Text = ('{0:0}' -f $out)
+            $ui.FpsText.Foreground = Brush $(if ($out -ge 40) { '#3DD68C' } elseif ($out -ge 24) { '#F5C26B' } else { '#FF8A8A' })
+            $cap = "画面源 $('{0:0}' -f $src) 帧"
+            if ($null -ne $st.proc_ms) { $cap += " · 每帧处理 $('{0:0.0}' -f [double]$st.proc_ms) ms" }
+            # fewer frames out than come in, and not because of the cap: the GPU cannot keep up
+            # (for 3 s in a row: the numbers are averages and lag behind a change)
+            $key = "$($st.pipelines)|$($st.fps_cap)|$($st.model)"
+            if ($key -ne $script:slowKey) { $script:slowKey = $key; $script:slowTicks = 0 }
+            if ($src - $out -gt 5 -and $out -lt [double]$st.fps_cap - 3) { $script:slowTicks++ } else { $script:slowTicks = 0 }
+            if ($script:slowTicks -ge 6) { $cap += ' · 显卡跟不上' }
+            $ui.CapText.Text = $cap
+            $trayText += (' · {0:0} 帧' -f $out)
         }
         $ui.FpsBox.Visibility = 'Visible'
     } else {
         $ui.FpsBox.Visibility = 'Collapsed'
     }
 
-    # main button
-    $ui.ToggleBtn.IsEnabled = -not $busy
+    # main button: while starting it cancels
+    $ui.ToggleBtn.IsEnabled = -not $stopping
     if ($starting) {
-        $ui.ToggleIcon.Text = [string][char]0xE895; $ui.ToggleText.Text = '启动中……'
-    } elseif ($script:stopping) {
+        $ui.ToggleIcon.Text = [string][char]0xE711; $ui.ToggleText.Text = '取消'
+    } elseif ($stopping) {
         $ui.ToggleIcon.Text = [string][char]0xE895; $ui.ToggleText.Text = '关闭中……'
     } elseif ($running) {
         $ui.ToggleIcon.Text = [string][char]0xE71A; $ui.ToggleText.Text = '关闭 3D'
     } else {
         $ui.ToggleIcon.Text = [string][char]0xE768; $ui.ToggleText.Text = '开启 3D'
     }
-    $ui.ToggleBtn.Background = Brush $(if ($running -and -not $busy) { '#3A3D45' } else { '#5B8CFF' })
-    $ui.ApplyBtn.Visibility = if ($running -and -not $busy -and (Test-SettingsChanged)) { 'Visible' } else { 'Collapsed' }
-    if ($running -and (Test-WindowResized)) {
-        $ui.WarnText.Text = '播放器窗口的大小变了：点「应用更改」重新开始，不然画面会被裁掉或留黑边。'
-        $ui.WarnBar.Visibility = 'Visible'
-        $script:resizeWarn = $true
-    } elseif ($script:resizeWarn) {
-        $script:resizeWarn = $false
-        Update-SourceWarning
-    }
+    $ui.ToggleBtn.Background = Brush $(if ($running -or $starting) { '#3A3D45' } else { '#5B8CFF' })
 
     # tray
-    $miToggle.Text = if ($running -or $starting) { "关闭 3D　$($script:hk[1])" } else { "开启 3D　$($script:hk[1])" }
-    $miToggle.Enabled = -not $busy
+    $miToggle.Text = if ($script:wantOn) { "关闭 3D　$($script:hk[1])" } else { "开启 3D　$($script:hk[1])" }
+    $miToggle.Enabled = -not $stopping
     $miStatus.Text = $trayText
     $sel = Get-SelectedModel
     foreach ($k in $miModels.Keys) { $miModels[$k].Checked = ($k -eq $sel) }
     $tip = '2D→3D · ' + $trayText
     $tray.Text = $tip.Substring(0, [Math]::Min(63, $tip.Length))
-
-    if ($applyNow) { Start-Viewer }   # a model was picked during the launch that just ended
 }
 
 # ---- hotkeys ----
@@ -1246,8 +1276,10 @@ function Invoke-Safe([scriptblock]$block) {
     try { & $block; Update-Status } catch { Set-Error $_.Exception.Message }
 }
 $ui.ToggleBtn.Add_Click({ Invoke-Safe { Switch-ToggleViewer } })
-$ui.ApplyBtn.Add_Click({ Invoke-Safe { Start-Viewer } })
 $ui.ErrorClose.Add_Click({ Set-Error $null })
+$ui.CompileInstall.Add_Click({
+    if (Test-Path $compileInstaller) { Start-Process -FilePath $compileInstaller -WorkingDirectory (Split-Path $compileInstaller) }
+})
 $ui.DownloadBtn.Add_Click({
     if (Test-Path $downloadBat) { Start-Process -FilePath $downloadBat -WorkingDirectory $root }
 })
@@ -1255,38 +1287,52 @@ $ui.LogBtn.Add_Click({
     if (Test-Path $logPath) { Start-Process notepad.exe -ArgumentList "`"$logPath`"" }
     else { Show-Balloon '还没有日志，启动一次 3D 后就会有。' }
 })
+# every change goes to a running 3D picture at once (Push-Settings)
 foreach ($rb in $cards.Values) {
     $rb.Add_Checked({
         param($sender, $e)
         $settings.Model = [string]$sender.Tag
-        Save-Settings
-        try { Update-Status } catch { }
+        Invoke-Safe { Push-Settings }
     })
 }
 foreach ($rb in $fpsChips.Values) {
     $rb.Add_Checked({
         param($sender, $e)
         $settings.Fps = [int]$sender.Tag
-        Save-Settings
-        try { Update-Status } catch { }
+        Invoke-Safe { Push-Settings }
+    })
+}
+foreach ($rb in $detailChips.Values) {
+    $rb.Add_Checked({
+        param($sender, $e)
+        $settings.Detail = [string]$sender.Tag
+        Update-PerfHint
+        Invoke-Safe { Push-Settings }
+    })
+}
+foreach ($rb in $compileChips.Values) {
+    $rb.Add_Checked({
+        param($sender, $e)
+        $settings.Compile = [bool]$sender.Tag
+        Update-PerfHint
+        Invoke-Safe { Push-Settings }
     })
 }
 $ui.SrcMonitor.IsChecked = ($settings.Source -ne 'window')
 $ui.SrcWindow.IsChecked = ($settings.Source -eq 'window')
 Set-Source $settings.Source
-$ui.SrcMonitor.Add_Checked({ Invoke-Safe { Set-Source 'monitor'; Save-Settings; Update-Status } })
-$ui.SrcWindow.Add_Checked({ Invoke-Safe { Set-Source 'window'; Save-Settings; Update-Status } })
+$ui.SrcMonitor.Add_Checked({ Invoke-Safe { Set-Source 'monitor'; Push-Settings } })
+$ui.SrcWindow.Add_Checked({ Invoke-Safe { Set-Source 'window'; Push-Settings } })
 $ui.WinRefresh.Add_Click({ Invoke-Safe { Update-WindowList; Update-Status } })
 $ui.WinMore.Add_Click({ Invoke-Safe { $script:showAllWindows = -not $script:showAllWindows; Update-WindowList } })
 $ui.DivSlider.Add_ValueChanged({
     Update-DivText
     $settings.Divergence = Get-Divergence
-    Save-Settings
-    try { Update-Status } catch { }
+    Invoke-Safe { Push-Settings }
 })
 foreach ($k in @($miModels.Keys)) {
     # no GetNewClosure: it would hide the script-scope functions; the item comes in as $sender
-    $miModels[$k].Add_Click({ param($sender, $e) Invoke-Safe { Select-Model ([string]$sender.Tag) $true } })
+    $miModels[$k].Add_Click({ param($sender, $e) Invoke-Safe { Select-Model ([string]$sender.Tag) } })
 }
 $miToggle.Add_Click({ Invoke-Safe { Switch-ToggleViewer } })
 $miPanel.Add_Click({ Show-Panel })
@@ -1326,7 +1372,7 @@ $miExit.Add_Click({
 })
 
 $timer = New-Object System.Windows.Threading.DispatcherTimer
-$timer.Interval = [TimeSpan]::FromMilliseconds(1500)
+$timer.Interval = [TimeSpan]::FromMilliseconds(500)
 $timer.Add_Tick({
     try {
         if ($showEvent.WaitOne(0)) { Show-Panel }   # a second start asked us to show up
@@ -1335,6 +1381,14 @@ $timer.Add_Tick({
 })
 
 Update-MonitorList
+# a 3D picture still running from before (the panel was closed with "退出面板"): take it over
+$script:status = Read-HostStatus
+if ($script:status -and (Test-HostAlive) -and @('starting', 'loading', 'switching', 'running') -contains [string]$script:status.state) {
+    $script:wantOn = $true
+    $script:rev = [Math]::Max($script:rev, [int]$script:status.rev)
+    Write-Control   # the settings shown here, should they differ from what runs
+}
+Update-CompileAvailability
 Update-Status
 if (-not $nunifInstalled) { Set-Error '还没安装 iw3：请先双击 install.bat，装好后重新打开面板。' }
 $timer.Start()
