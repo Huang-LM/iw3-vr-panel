@@ -164,7 +164,11 @@ $fpsChoices = @(24, 30, 45, 60, 240)
 # change, e.g. a browser tab, so the process name is kept to find it again)
 # Detail: input size of the depth model (low / standard / high); Compile: torch.compile speed-up
 $detailChoices = @('low', 'standard', 'high')
+# Convergence: iw3's --convergence, where the screen plane lies (1 = at the nearest object, so the
+# whole picture is behind the screen; 0 = at the farthest, all of it comes out); ForegroundScale:
+# iw3's --foreground-scale (> 0 people / foreground deeper, < 0 background deeper, 0 = off)
 $settings = @{ Model = (Get-DefaultModel); MonitorId = ''; Divergence = 1.0; Fps = 60
+               Convergence = 1.0; ForegroundScale = 0.0
                Source = 'monitor'; WindowTitle = ''; WindowProc = ''; Detail = 'standard'; Compile = $false }
 if (Test-Path $settingsPath) {
     try {
@@ -172,6 +176,8 @@ if (Test-Path $settingsPath) {
         if ($s.Model) { $settings.Model = [string]$s.Model }
         if ($s.MonitorId) { $settings.MonitorId = [string]$s.MonitorId }
         if ($s.Divergence) { $settings.Divergence = [double]$s.Divergence }
+        if ($null -ne $s.Convergence) { $settings.Convergence = [double]$s.Convergence }
+        if ($null -ne $s.ForegroundScale) { $settings.ForegroundScale = [double]$s.ForegroundScale }
         if ($s.Fps) { $settings.Fps = [int]$s.Fps }
         if ($s.Source -eq 'window') { $settings.Source = 'window' }
         if ($s.WindowTitle) { $settings.WindowTitle = [string]$s.WindowTitle }
@@ -182,6 +188,8 @@ if (Test-Path $settingsPath) {
 }
 if (-not (Test-ModelAvailable $settings.Model)) { $settings.Model = Get-DefaultModel }
 $settings.Divergence = [Math]::Max(0.3, [Math]::Min(2.0, [Math]::Round($settings.Divergence, 1)))
+$settings.Convergence = [Math]::Max(0.0, [Math]::Min(1.0, [Math]::Round($settings.Convergence, 1)))
+$settings.ForegroundScale = [Math]::Max(-3.0, [Math]::Min(3.0, [Math]::Round($settings.ForegroundScale * 2) / 2))
 if ($fpsChoices -notcontains $settings.Fps) { $settings.Fps = 60 }
 if ($detailChoices -notcontains $settings.Detail) { $settings.Detail = 'standard' }
 function Get-FpsLabel($v) { if ([int]$v -ge 240) { '不限' } else { "$v 帧" } }
@@ -329,6 +337,7 @@ function Write-Control {
     $data = [ordered]@{
         rev = $script:rev; on = $script:wantOn
         model = $settings.Model; divergence = [double]$settings.Divergence; fps = [int]$settings.Fps
+        convergence = [double]$settings.Convergence; foreground_scale = [double]$settings.ForegroundScale
         detail = $settings.Detail; compile = [bool]($settings.Compile -and $capture -eq 'wc_cuda' -and (Test-CompileReady))
         capture = $capture; monitor = $capIndex; window = $win
         viewer = [ordered]@{ screen = (Get-ViewerScreen $capIndex) }
@@ -656,6 +665,52 @@ function Get-HostErrorText($st) {
       <TextBlock Grid.Column="2" Text="强" Foreground="{StaticResource Faint}" VerticalAlignment="Center" Margin="10,0,2,0"/>
     </Grid>
 
+    <!-- convergence + foreground scale -->
+    <Grid Margin="0,14,0,0">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="28"/>
+        <ColumnDefinition Width="*"/>
+      </Grid.ColumnDefinitions>
+      <StackPanel ToolTip="屏幕平面放在多深的地方：往左整个画面都在屏幕后面，看着最舒服；往右画面凸出屏幕，更有冲击力，但画面边缘容易看着别扭">
+        <Grid>
+          <TextBlock Text="汇聚面" Style="{StaticResource SectionTitle}"/>
+          <TextBlock x:Name="ConvText" HorizontalAlignment="Right" FontSize="13" FontWeight="SemiBold"
+                     Foreground="{StaticResource Accent}" Margin="0,0,4,0"/>
+        </Grid>
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <TextBlock Text="入屏" Foreground="{StaticResource Faint}" VerticalAlignment="Center" Margin="2,0,10,0"/>
+          <!-- reversed: iw3's 1.0 (all behind the screen) on the left -->
+          <Slider x:Name="ConvSlider" Grid.Column="1" Style="{StaticResource Modern}" Minimum="0" Maximum="1"
+                  IsDirectionReversed="True" TickFrequency="0.1" IsSnapToTickEnabled="True" SmallChange="0.1" LargeChange="0.2"/>
+          <TextBlock Grid.Column="2" Text="出屏" Foreground="{StaticResource Faint}" VerticalAlignment="Center" Margin="10,0,2,0"/>
+        </Grid>
+      </StackPanel>
+      <StackPanel Grid.Column="2" ToolTip="往右：人物、前景更立体，背景更平（适合人物显得扁平的画面）；往左：背景更有纵深，前景更平。看视频一般用 0">
+        <Grid>
+          <TextBlock Text="前景缩放" Style="{StaticResource SectionTitle}"/>
+          <TextBlock x:Name="FgText" HorizontalAlignment="Right" FontSize="13" FontWeight="SemiBold"
+                     Foreground="{StaticResource Accent}" Margin="0,0,4,0"/>
+        </Grid>
+        <Grid>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <TextBlock Text="背景" Foreground="{StaticResource Faint}" VerticalAlignment="Center" Margin="2,0,10,0"/>
+          <Slider x:Name="FgSlider" Grid.Column="1" Style="{StaticResource Modern}" Minimum="-3" Maximum="3"
+                  TickFrequency="0.5" IsSnapToTickEnabled="True" SmallChange="0.5" LargeChange="1"/>
+          <TextBlock Grid.Column="2" Text="人物" Foreground="{StaticResource Faint}" VerticalAlignment="Center" Margin="10,0,2,0"/>
+        </Grid>
+      </StackPanel>
+    </Grid>
+
     <!-- frame-rate cap -->
     <Grid Margin="0,18,0,0">
       <TextBlock Text="帧率上限" Style="{StaticResource SectionTitle}"/>
@@ -707,7 +762,7 @@ $ui = @{}
 foreach ($n in 'StatusDot', 'StatusText', 'FpsBox', 'FpsText', 'CapText', 'WarnBar', 'WarnText', 'ErrorBar',
                'ErrorText', 'ErrorClose', 'ToggleBtn', 'ToggleIcon', 'ToggleText', 'ModelGrid',
                'MonitorPanel', 'MonitorBox', 'WindowBox', 'WindowPanel', 'WinRefresh', 'WinMore', 'SrcMonitor', 'SrcWindow',
-               'DivText', 'DivSlider', 'FpsPanel', 'DetailPanel', 'CompilePanel', 'PerfHint', 'CompileInstall',
+               'DivText', 'DivSlider', 'ConvText', 'ConvSlider', 'FgText', 'FgSlider', 'FpsPanel', 'DetailPanel', 'CompilePanel', 'PerfHint', 'CompileInstall',
                'HotkeyPanel', 'HintText', 'LogBtn', 'DownloadBtn') {
     $ui[$n] = $window.FindName($n)
 }
@@ -805,6 +860,20 @@ function Update-DivText {
     $ui.DivText.Text = ('{0:0.0} · {1}' -f $v, $word)
 }
 Update-DivText
+
+$ui.ConvSlider.Value = $settings.Convergence
+$ui.FgSlider.Value = $settings.ForegroundScale
+function Update-ConvText {
+    $v = [Math]::Round($ui.ConvSlider.Value, 1)
+    $word = if ($v -ge 0.95) { '全在屏幕后' } elseif ($v -ge 0.6) { '少量出屏' } elseif ($v -ge 0.3) { '一半出屏' } else { '大量出屏' }
+    $ui.ConvText.Text = ('{0:0.0} · {1}' -f $v, $word)
+}
+function Update-FgText {
+    $v = [Math]::Round($ui.FgSlider.Value * 2) / 2
+    $ui.FgText.Text = if ($v -eq 0) { '0 · 关闭' } elseif ($v -gt 0) { ('+{0:0.0} · 人物更立体' -f $v) } else { ('{0:0.0} · 背景更深' -f $v) }
+}
+Update-ConvText
+Update-FgText
 
 # frame-rate cap chips
 $fpsChips = [ordered]@{}
@@ -1328,6 +1397,16 @@ $ui.WinMore.Add_Click({ Invoke-Safe { $script:showAllWindows = -not $script:show
 $ui.DivSlider.Add_ValueChanged({
     Update-DivText
     $settings.Divergence = Get-Divergence
+    Invoke-Safe { Push-Settings }
+})
+$ui.ConvSlider.Add_ValueChanged({
+    Update-ConvText
+    $settings.Convergence = [Math]::Round($ui.ConvSlider.Value, 1)
+    Invoke-Safe { Push-Settings }
+})
+$ui.FgSlider.Add_ValueChanged({
+    Update-FgText
+    $settings.ForegroundScale = [Math]::Round($ui.FgSlider.Value * 2) / 2
     Invoke-Safe { Push-Settings }
 })
 foreach ($k in @($miModels.Keys)) {

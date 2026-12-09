@@ -8,7 +8,8 @@
 #   iw3-3d-control.json  written by the panel: what should be running (the wanted state)
 #   iw3-3d-status.json   written by this host: what is running (state, FPS, errors)
 #
-# - 3D strength and the frame-rate cap are applied to the running pipeline at once.
+# - 3D strength, convergence, foreground scale and the frame-rate cap are applied to the running
+#   pipeline at once.
 # - Model, depth detail, capture source ... restart only the pipeline inside this process; the old
 #   picture stays on screen until the new one is ready.
 # - Turning 3D off closes the viewer and unloads the model, but keeps the process around for a
@@ -16,6 +17,7 @@
 #
 # The control file ("rev" is a counter the panel bumps on every write; the status echoes it):
 #   { "rev": 12, "on": true, "model": "Distill_Any_B", "divergence": 1.4, "fps": 60,
+#     "convergence": 1.0, "foreground_scale": 0.0,
 #     "capture": "wc_cuda", "monitor": 1, "window": null | {"hwnd": 1234, "title": "..."},
 #     "detail": "low|standard|high", "compile": false,
 #     "viewer": null | {"screen": "\\\\.\\DISPLAY1"} | {"rect": [x, y, w, h]},
@@ -54,6 +56,8 @@ DEFAULTS = {
     "quit": False,
     "model": "Any_V2_S",
     "divergence": 1.0,
+    "convergence": 1.0,  # screen plane: 1 = the nearest object (all behind the screen), 0 = the farthest
+    "foreground_scale": 0.0,  # > 0: foreground deeper / background flatter, < 0 the other way
     "fps": 60,
     "capture": "wc_cuda",
     "monitor": 0,
@@ -259,6 +263,8 @@ def normalize_control(raw):
     cfg["quit"] = bool(cfg["quit"])
     cfg["model"] = str(cfg["model"])
     cfg["divergence"] = max(0.0, min(10.0, float(cfg["divergence"])))
+    cfg["convergence"] = max(0.0, min(1.0, float(cfg["convergence"])))
+    cfg["foreground_scale"] = max(-3.0, min(3.0, float(cfg["foreground_scale"])))
     cfg["fps"] = max(1, min(240, int(cfg["fps"])))
     cfg["capture"] = str(cfg["capture"])
     cfg["monitor"] = int(cfg["monitor"])
@@ -639,9 +645,14 @@ class Host:
     def apply_live(self, session, cfg):
         old, session.cfg = session.cfg, cfg
         try:
-            with session.args.state["args_lock"]:
-                session.args.divergence = cfg["divergence"]
-                session.args.stream_fps = cfg["fps"]
+            args = session.args
+            with args.state["args_lock"]:
+                args.stream_fps = cfg["fps"]
+            looks = {k: cfg[k] for k in ("divergence", "convergence", "foreground_scale")}
+            if any(looks[k] != old[k] for k in looks):
+                # iw3's own helper, as its GUI uses it: also re-resolves the depth mapper for the
+                # foreground scale and passes the convergence on to an auto-convergence model
+                self.DU.update_runtime_stream_settings(args, looks)
         except Exception as e:
             log(f"live update failed ({e!r}): restarting the pipeline instead")
             session.request_stop("restart")
@@ -650,7 +661,7 @@ class Host:
             place_window(session.hwnd, self.viewer_rect(cfg["viewer"]), keep_z=True)
         if not session.running:
             return  # still starting: the status is written with the first picture
-        if cfg["divergence"] != old["divergence"]:
+        if any(cfg[k] != old[k] for k in ("divergence", "convergence", "foreground_scale")):
             self.wake_capture(session)  # show the change on a paused picture too
         self.status.update(rev=cfg["rev"], **self.describe(cfg))
 
@@ -793,6 +804,8 @@ class Host:
         return {
             "model": cfg["model"],
             "divergence": cfg["divergence"],
+            "convergence": cfg["convergence"],
+            "foreground_scale": cfg["foreground_scale"],
             "fps_cap": cfg["fps"],
             "detail": cfg["detail"],
             "compile": cfg["compile"] and not self.compile_failed,
@@ -877,6 +890,7 @@ class Host:
         argv = list(BASE_ARGS)
         argv += ["--stream-fps", str(cfg["fps"]), "--screenshot", cfg["capture"]]
         argv += ["--depth-model", cfg["model"], "--divergence", f"{cfg['divergence']:.2f}"]
+        argv += ["--convergence", f"{cfg['convergence']:.2f}", "--foreground-scale", f"{cfg['foreground_scale']:.2f}"]
         resolution = DETAIL_RESOLUTION[cfg["detail"]]
         if resolution:
             argv += ["--resolution", str(resolution)]
@@ -947,7 +961,7 @@ class Host:
         self.status.update(state="switching" if switching else "loading", rev=cfg["rev"], error=None, error_code=None,
                            notice=None, phase=None, download=None, fps_out=None, fps_src=None, proc_ms=None, frame=None,
                            **self.describe(cfg))
-        log("session:", json.dumps({k: cfg[k] for k in ("rev", "model", "detail", "compile", "divergence", "fps")}),
+        log("session:", json.dumps({k: cfg[k] for k in ("rev", "model", "detail", "compile", "divergence", "convergence", "foreground_scale", "fps")}),
             f"window {wininfo['size'][0]}x{wininfo['size'][1]}" if wininfo else f"monitor {cfg['monitor']}")
 
         args = self.build_args(cfg, wininfo)
